@@ -54,6 +54,10 @@ Do this routine without being asked:
 - Validate algorithm changes by replaying real epochs offline
   (`nights/*.bin`) before shipping — established pattern for the DEEP
   fix and both auto-detect rules.
+- Service changes must keep the host tests passing
+  (`SleepVue/Tests/Host`, GoogleTest against the SDK's kernel doubles;
+  see its README). They run the firmware code itself, including the
+  replay gate against recorded nights; add a test with each rule change.
 - Bump `BUILD_VERSION` in `SleepVue/Software/Apps/HelloWorld-CMake/CMakeLists.txt`
   on every behavioral change; keep it semver-clean.
 - Git: commit only when the user asks. Message style: short imperative

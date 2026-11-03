@@ -119,7 +119,13 @@ private:
     void onStartGUI();
     void onStopGUI();
 
+    // Host tests (SleepVue/Tests/Host) drive the private epoch, staging
+    // and storage paths directly; the watch build never sees the peer.
+    friend class ServiceTestPeer;
+
     void handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data);
+    // One cleaned 1 Hz HR sample into the open epoch's aggregate.
+    void addHrSample(uint8_t bpm, uint8_t trust);
     // HR cleaning gates (Sleep::Config kHr* knobs): trust, range, spike
     // confirmation. true = sample accepted into the epoch aggregate.
     bool acceptHrSample(uint8_t bpm, uint8_t trust);

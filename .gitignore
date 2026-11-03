@@ -14,6 +14,7 @@ nights/
 
 # App build output
 SleepVue/build/
+SleepVue/Tests/Host/build*/
 
 # iOS companion app build artifacts
 ios/.derivedData/

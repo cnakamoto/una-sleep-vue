@@ -31,7 +31,7 @@ constexpr uint32_t kStatePushEveryPolls = 5;
 } // namespace
 
 Service::Service(SDK::Kernel& kernel)
-    : mKernel(SDK::KernelProviderService::GetInstance().getKernel())
+    : mKernel(kernel)
     , mGUIStarted(false)
     , mState(CustomMessage::TrackingState::IDLE)
     , mSensorHr(SDK::Sensor::Type::HEART_RATE, 10.0f)
@@ -244,21 +244,7 @@ void Service::handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data)
                 if (bpm == 0) {
                     continue; // sensor ramp-up, not a real sample
                 }
-                // Cleaning gates (kHr* knobs): the probe nights showed
-                // up to 22% of samples at trust 0/1 feeding straight
-                // into epoch means; rejected samples only set the
-                // epoch's dropped flag, never the aggregate.
-                if (acceptHrSample(bpm, static_cast<uint8_t>(p.getTrustLevel() + 0.5f))) {
-                    mLiveHr = bpm;
-                    if (mEpochHrCount < Sleep::Config::kEpochHrMaxSamples) {
-                        mEpochHrSamples[mEpochHrCount] = bpm;
-                        ++mEpochHrCount;
-                    } else if (mEpochHrExtra < 255) {
-                        ++mEpochHrExtra;
-                    }
-                } else {
-                    mEpochHrDropped = true;
-                }
+                addHrSample(bpm, static_cast<uint8_t>(p.getTrustLevel() + 0.5f));
                 if (Sleep::Config::kBeatProbeEnabled) {
                     char line[40];
                     snprintf(line, sizeof(line), "H,%lu,%u,%u\n",
@@ -637,6 +623,24 @@ Sleep::Stage Service::classifyEpoch(uint8_t movement, uint8_t hrMean) const
         return Sleep::Stage::DEEP;
     }
     return Sleep::Stage::LIGHT;
+}
+
+void Service::addHrSample(uint8_t bpm, uint8_t trust)
+{
+    // Cleaning gates (kHr* knobs): the probe nights showed up to 22% of
+    // samples at trust 0/1 feeding straight into epoch means; rejected
+    // samples only set the epoch's dropped flag, never the aggregate.
+    if (acceptHrSample(bpm, trust)) {
+        mLiveHr = bpm;
+        if (mEpochHrCount < Sleep::Config::kEpochHrMaxSamples) {
+            mEpochHrSamples[mEpochHrCount] = bpm;
+            ++mEpochHrCount;
+        } else if (mEpochHrExtra < 255) {
+            ++mEpochHrExtra;
+        }
+    } else {
+        mEpochHrDropped = true;
+    }
 }
 
 // HR cleaning gates — must stay byte-exact with hr_filter_study.py's
