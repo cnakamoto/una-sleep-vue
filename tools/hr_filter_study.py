@@ -116,23 +116,9 @@ def filter_epoch(filt, samples):
 
 
 def load_night(path):
-    with open(path, "rb") as f:
-        blob = f.read()
-    magic, date_key, bed, wake, n = struct.unpack("<4sIIIH", blob[:18])
-    assert magic == b"SLP1", magic
-    hdr = dict(zip(("hrMin", "hrAvg", "hrMax", "flags", "hrCoverage"),
-                   struct.unpack("<BBBBB", blob[26:31])))
-    epochs = []
-    for i in range(n):
-        (bits,) = struct.unpack("<I", blob[32 + i * 4: 36 + i * 4])
-        q = (bits >> 24) & 0xFF
-        epochs.append({
-            "stage": bits & 0x3,
-            "move": (bits >> 2) & 0x3F,
-            "hr": (bits >> 8) & 0xFF,
-            "hrSamples": q & 0x3F,      # 0 in pre-0.9.0 files
-            "hrDropped": bool(q & 0x40),
-        })
+    """SLP1 or SLP2 via plot_night.load (one parser for the tools)."""
+    from plot_night import load
+    date_key, bed, epochs, hdr = load(path)
     return date_key, bed, epochs, hdr
 
 
@@ -264,7 +250,7 @@ def report(prb_path, slp_path):
 
 
 def compare(prb_path, slp_path):
-    """Ship gate: the 0.9.0 watch's .bin must equal the replay exactly."""
+    """Ship gate: the watch's .bin (v0.9.0+) must equal the replay exactly."""
     start, probe = load_probe(prb_path)
     date_key, bed, epochs, hdr = load_night(slp_path)
     n = len(epochs)
@@ -273,16 +259,23 @@ def compare(prb_path, slp_path):
         bad.append(f"probe start {start} != bedEpoch {bed}")
     for i, (med, n_acc, dropped) in enumerate(replay(probe, n)):
         e = epochs[i]
+        if e.get("unworn"):
+            continue  # SLP2: off the wrist, nothing recorded (the replay
+                      # doesn't know the worn state)
         want = (med, min(n_acc, HR_QUALITY_CAP), dropped)
         got = (e["hr"], e["hrSamples"], e["hrDropped"])
         if want != got:
             bad.append(f"epoch {i}: bin hr/samples/dropped {got} != replay {want}")
-    valid = sorted(e["hr"] for e in epochs if e["hr"] > 0)
+    # Header HR stats cover the sleep period's worn epochs (SLP1: all).
+    from plot_night import period_range
+    pr = period_range(bed, epochs, hdr)
+    period = [e for e in epochs[pr[0]:pr[1]] if not e.get("unworn")] if pr else []
+    valid = sorted(e["hr"] for e in period if e["hr"] > 0)
     want_hdr = {
         "hrMin": pct(valid, 5),
         "hrAvg": sum(valid) // len(valid) if valid else 0,
         "hrMax": pct(valid, 95),
-        "hrCoverage": len(valid) * 100 // n if n else 0,
+        "hrCoverage": len(valid) * 100 // len(period) if period else 0,
     }
     for k, v in want_hdr.items():
         if hdr[k] != v:

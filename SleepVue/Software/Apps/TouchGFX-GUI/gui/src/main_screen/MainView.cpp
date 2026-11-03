@@ -25,6 +25,20 @@ void fmtClock(uint16_t minutes, char* out, size_t outSize)
              static_cast<unsigned>(minutes % 60));
 }
 
+// Recording window -> "WIN 21-09", or "WIN 21:30-08:45" off the hour.
+void fmtWindow(uint16_t start, uint16_t end, char* out, size_t outSize)
+{
+    if (start % 60 == 0 && end % 60 == 0) {
+        snprintf(out, outSize, "WIN %02u-%02u",
+                 static_cast<unsigned>(start / 60), static_cast<unsigned>(end / 60));
+    } else {
+        char a[8], b[8];
+        fmtClock(start, a, sizeof(a));
+        fmtClock(end, b, sizeof(b));
+        snprintf(out, outSize, "WIN %s-%s", a, b);
+    }
+}
+
 // 240x240 round screen: y coordinates keep content inside the visible
 // chord and clear of the button legend icons at the side edges.
 constexpr int16_t kScreenW    = 240;
@@ -127,7 +141,7 @@ void MainView::onHistoryEntry(const CustomMessage::HistoryEntryData& entry)
 
 void MainView::renderStatus(bool tracking)
 {
-    touchgfx::Unicode::strncpy(statusBuffer, tracking ? "SLEEP" : "IDLE",
+    touchgfx::Unicode::strncpy(statusBuffer, tracking ? "REC" : "IDLE",
                                kStatusBufferSize);
     statusText.setColor(tracking ? colorSleep() : colorIdle());
     statusText.invalidate();
@@ -236,19 +250,32 @@ void MainView::render()
     mainText.setPosition(0, kTextY, kTextW, kTextH);
     mainText.setTypedText(touchgfx::TypedText(T_TMP_MEDIUM_18));
 
+    // The recording window (ADR-0007), always known once state arrived.
+    char window[20] = "";
+    if (mHasState) {
+        fmtWindow(mState.windowStartMin, mState.windowEndMin, window, sizeof(window));
+    }
+
     if (tracking) {
         hideStageBar();
-        char dur[12];
+        char dur[12], until[8];
         fmtDur(mState.elapsedMin, dur, sizeof(dur));
+        fmtClock(mState.untilMin, until, sizeof(until));
         if (mState.liveHr > 0) {
             snprintf(stagingBuf, sizeof(stagingBuf),
-                     "SLEEPING %s\nHR %u BPM\n\nR1 STOP",
-                     dur, static_cast<unsigned>(mState.liveHr));
+                     "RECORDING %s\nHR %u BPM\nUNTIL %s\n\nR1 STOP",
+                     dur, static_cast<unsigned>(mState.liveHr), until);
         } else {
             snprintf(stagingBuf, sizeof(stagingBuf),
-                     "SLEEPING %s\nHR --\n\nR1 STOP",
-                     dur);
+                     "RECORDING %s\nHR --\nUNTIL %s\n\nR1 STOP",
+                     dur, until);
         }
+    } else if (mHasSummary && mSummary.totalMin == 0) {
+        // A worn night in which no sleep period was detected; the phone
+        // can set one by hand.
+        hideStageBar();
+        snprintf(stagingBuf, sizeof(stagingBuf),
+                 "LAST NIGHT\nNO SLEEP\nDETECTED\n%s\nR1 START L1 WK", window);
     } else if (mHasSummary && mSummary.totalMin > 0) {
         renderStageBar();
         char total[12], deep[12], light[12], awake[12], bed[8], wake[8];
@@ -260,13 +287,13 @@ void MainView::render()
         fmtClock(mSummary.wakeMin, wake, sizeof(wake));
 
         const char* endNote = "";
-        if (mSummary.flags & Sleep::Flags::kAbortedUnworn) endNote = "END: UNWORN";
-        else if (mSummary.flags & Sleep::Flags::kAbortedBattery) endNote = "END: BATTERY";
+        if (mSummary.flags & Sleep::Flags::kAbortedBattery) endNote = "END: BATTERY";
         else if (mSummary.flags & Sleep::Flags::kInterrupted) endNote = "END: PWR OFF";
-        else if (mSummary.flags & Sleep::Flags::kAutoWake) endNote = "END: AUTO-WAKE";
-        // The end note and the auto-start hint share a line to keep the
-        // page to 5 lines (status field + stage bar take the top).
-        const char* note = endNote[0] ? endNote : "AUTO 20-03";
+        else if (mSummary.flags & Sleep::Flags::kOverrunCap) endNote = "END: +2H CAP";
+        else if (mSummary.flags & Sleep::Flags::kAutoWake) endNote = "END: LATE WAKE";
+        // The end note and the window share a line to keep the page to 5
+        // lines (status field + stage bar take the top).
+        const char* note = endNote[0] ? endNote : window;
 
         // Short centered lines that stay inside the ring's inner edge.
         if (mSummary.hrMin > 0) {
@@ -284,7 +311,7 @@ void MainView::render()
     } else {
         hideStageBar();
         snprintf(stagingBuf, sizeof(stagingBuf),
-                 "NO SLEEP YET\n\nAUTO 20-03\nR1 START L1 WK");
+                 "NO SLEEP YET\n\n%s\nR1 START L1 WK", window);
     }
 
     flushMainText();

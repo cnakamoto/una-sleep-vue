@@ -64,21 +64,36 @@ std::time_t epochToLocal(std::time_t utc)
 
 bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader& hdr)
 {
-    if (hdr.epochCount == 0 || hdr.wakeEpoch <= hdr.bedEpoch) {
+    // The sleep period only (ADR-0007): a night without one exports
+    // nothing, and the rest of the recording window stays on the watch.
+    if (hdr.epochCount == 0 || hdr.sleepStart == 0 || hdr.sleepEnd <= hdr.sleepStart
+            || hdr.sleepStart < hdr.sessionStart) {
         return false;
     }
+    const uint32_t bedEpoch  = hdr.sleepStart;
+    const uint32_t wakeEpoch = hdr.sleepEnd;
+    const uint16_t first = static_cast<uint16_t>(
+        (hdr.sleepStart - hdr.sessionStart) / Sleep::Config::kEpochSec);
+    uint16_t count = static_cast<uint16_t>(
+        (hdr.sleepEnd - hdr.sleepStart) / Sleep::Config::kEpochSec);
+    if (first >= hdr.epochCount) {
+        return false;
+    }
+    if (count > hdr.epochCount - first) {
+        count = hdr.epochCount - first;
+    }
 
-    // Open the finalized night file (records start after the header).
+    // Open the finalized night file at the period's first record.
     auto src = kernel.fs.file(Sleep::kCurrentFile);
     if (!src || !src->open(false)) {
         LOG_INFO("export: night file open failed\n");
         return false;
     }
-    src->seek(sizeof(Sleep::SessionHeader));
+    src->seek(hdr.headerSize + first * sizeof(Sleep::EpochRecord));
 
-    // Activity/YYYYMM/ from local bed time — the phone's sync convention.
+    // Activity/YYYYMM/ from local sleep start — the phone's sync convention.
     std::tm bedTm {};
-    std::time_t bed = static_cast<std::time_t>(hdr.bedEpoch);
+    std::time_t bed = static_cast<std::time_t>(bedEpoch);
     localtime_r(&bed, &bedTm);
 
     char dir[32];
@@ -112,7 +127,7 @@ bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader
         .u16(static_cast<uint16_t>(fit::Manufacturer::Development))
         .u16(0)
         .u32(0)
-        .u32(toFitTime(hdr.wakeEpoch))
+        .u32(toFitTime(wakeEpoch))
         .write();
 
     // developer_data_id + sleep_stage field description
@@ -174,23 +189,27 @@ bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader
 
     // START
     w.data(L_EVENT)
-        .u32(toFitTime(hdr.bedEpoch))
+        .u32(toFitTime(bedEpoch))
         .u8(static_cast<uint8_t>(fit::Event::Timer))
         .u8(static_cast<uint8_t>(fit::EventType::Start))
         .write();
 
-    // One record per epoch (0xFF = invalid HR sentinel, stage always valid)
+    // One record per worn epoch (0xFF = invalid HR sentinel, stage always
+    // valid); unworn epochs leave a gap.
     Sleep::EpochRecord rec {};
-    for (uint16_t i = 0; i < hdr.epochCount; ++i) {
+    for (uint16_t i = 0; i < count; ++i) {
         size_t br = 0;
         if (!src->read(reinterpret_cast<char*>(&rec), sizeof(rec), br)
                 || br != sizeof(rec)) {
             ok = false;
             break;
         }
+        if (rec.unworn()) {
+            continue;
+        }
         uint8_t hr = rec.hrBpm() > 0 ? rec.hrBpm() : 0xFF;
         w.data(L_RECORD)
-            .u32(toFitTime(hdr.bedEpoch + i * Sleep::Config::kEpochSec))
+            .u32(toFitTime(bedEpoch + i * Sleep::Config::kEpochSec))
             .u8(hr)
             .u8(static_cast<uint8_t>(rec.stage()))
             .write();
@@ -199,17 +218,17 @@ bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader
 
     // STOP
     w.data(L_EVENT)
-        .u32(toFitTime(hdr.wakeEpoch))
+        .u32(toFitTime(wakeEpoch))
         .u8(static_cast<uint8_t>(fit::Event::Timer))
         .u8(static_cast<uint8_t>(fit::EventType::Stop))
         .write();
 
-    uint32_t durMs = (hdr.wakeEpoch - hdr.bedEpoch) * 1000;
+    uint32_t durMs = (wakeEpoch - bedEpoch) * 1000;
 
     // Single lap for the whole night
     w.data(L_LAP)
-        .u32(toFitTime(hdr.wakeEpoch))
-        .u32(toFitTime(hdr.bedEpoch))
+        .u32(toFitTime(wakeEpoch))
+        .u32(toFitTime(bedEpoch))
         .u32(durMs)
         .u32(durMs)
         .u16(0)
@@ -220,8 +239,8 @@ bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader
     // Session (sport: generic — the spike question is whether the phone
     // ingests app-written FIT at all; proper sleep typing comes later)
     w.data(L_SESSION)
-        .u32(toFitTime(hdr.wakeEpoch))
-        .u32(toFitTime(hdr.bedEpoch))
+        .u32(toFitTime(wakeEpoch))
+        .u32(toFitTime(bedEpoch))
         .u32(durMs)
         .u32(durMs)
         .u16(0)
@@ -233,9 +252,9 @@ bool SleepFitWriter::exportNight(SDK::Kernel& kernel, const Sleep::SessionHeader
         .write();
 
     w.data(L_ACTIVITY)
-        .u32(toFitTime(hdr.wakeEpoch))
+        .u32(toFitTime(wakeEpoch))
         .u32(durMs)
-        .u32(toFitTime(epochToLocal(static_cast<std::time_t>(hdr.wakeEpoch))))
+        .u32(toFitTime(epochToLocal(static_cast<std::time_t>(wakeEpoch))))
         .u16(1)
         .write();
 

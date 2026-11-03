@@ -1,6 +1,6 @@
-// Session lifecycle: placeholder header, close -> archive/last/index/FIT,
-// the discard rules, the night index ring, and the automatic start,
-// wake and abort rules.
+// Session lifecycle (ADR-0007): placeholder header, close -> archive/
+// last/index/FIT, the worn-time discard rule, the night index ring, and
+// the recording window's start, end, overrun and manual overrides.
 
 #include <gtest/gtest.h>
 
@@ -19,8 +19,8 @@ namespace {
 constexpr std::time_t kBed = ServiceHarness::kDefaultWall;  // 2026-09-15 23:00 EDT
 constexpr uint32_t kBedDate = 20260915;
 
-// A plausible night: steady HR, one motion event every 30 epochs so the
-// motionless-capture rule never fires.
+// A plausible night: steady HR, one motion event every 30 epochs so no
+// stretch is still long enough to be taken for an unworn watch.
 void runNight(ServiceHarness& h, int epochs, uint8_t bpm = 60)
 {
     for (int i = 0; i < epochs; ++i) {
@@ -63,18 +63,38 @@ TEST(Session, StartWritesAPlaceholderHeader)
 
     NightView v(h.read(kCurrentFile));
     ASSERT_TRUE(v.ok);
+    EXPECT_FALSE(v.slp1);
     EXPECT_EQ(v.hdr.dateKey, kBedDate);
-    EXPECT_EQ(v.hdr.bedEpoch, static_cast<uint32_t>(kBed));
+    EXPECT_EQ(v.hdr.sessionStart, static_cast<uint32_t>(kBed));
+    EXPECT_EQ(v.hdr.sessionEnd, 0u);
+    EXPECT_EQ(v.hdr.sleepStart, 0u);
     EXPECT_EQ(v.hdr.epochCount, 0);
-    EXPECT_EQ(v.hdr.wakeEpoch, 0u);
+    EXPECT_EQ(v.hdr.headerSize, sizeof(SessionHeader));
+    EXPECT_EQ(v.hdr.flags, 0);
     EXPECT_TRUE(v.epochs.empty());
 }
 
-TEST(Session, DateKeyIsTheLocalDateOfOnsetEvenAfterMidnight)
+TEST(Session, ManualStartIsFlaggedInThePlaceholder)
 {
-    ServiceHarness h(kBed + 90 * 60);  // 00:30 the next day
+    ServiceHarness h;
+    h.peer.startTracking(/*manual=*/true);
+    EXPECT_EQ(NightView(h.read(kCurrentFile)).hdr.flags, Flags::kManual);
+}
+
+TEST(Session, NightIsDatedByTheWindowStartEvenAfterMidnight)
+{
+    ServiceHarness h(kBed + 90 * 60);  // 00:30 the next day, window from 21:00
     h.peer.startTracking();
-    EXPECT_EQ(NightView(h.read(kCurrentFile)).hdr.dateKey, 20260916u);
+    EXPECT_EQ(NightView(h.read(kCurrentFile)).hdr.dateKey, kBedDate);
+    EXPECT_EQ(h.peer.closeAt(), kBed + 10 * 3600);  // 09:00
+}
+
+TEST(Session, ManualStartOutsideTheWindowEndsWithTheNextWindow)
+{
+    ServiceHarness h(kBed - 8 * 3600);  // 15:00
+    h.peer.startTracking(true);
+    EXPECT_EQ(NightView(h.read(kCurrentFile)).hdr.dateKey, kBedDate);
+    EXPECT_EQ(h.peer.closeAt(), kBed + 10 * 3600);  // tomorrow 09:00
 }
 
 TEST(Session, ClosedNightIsArchivedIndexedAndExported)
@@ -89,18 +109,24 @@ TEST(Session, ClosedNightIsArchivedIndexedAndExported)
     ASSERT_TRUE(h.exists(dateFile(kBedDate)));
     EXPECT_EQ(h.read(dateFile(kBedDate)), h.read(kLastFile));
 
+    // Asleep throughout: the period is the whole session.
     NightView v(h.read(kLastFile));
     ASSERT_TRUE(v.ok);
     EXPECT_EQ(v.hdr.epochCount, epochsFor(200));
     EXPECT_EQ(v.epochs.size(), static_cast<size_t>(epochsFor(200)));
+    EXPECT_EQ(v.hdr.sessionEnd, v.hdr.sessionStart + 200 * 60);
+    EXPECT_EQ(v.hdr.sleepStart, v.hdr.sessionStart);
+    EXPECT_EQ(v.hdr.sleepEnd, v.hdr.sessionEnd);
     EXPECT_EQ(v.hdr.totalMin, 200);
-    EXPECT_EQ(v.hdr.wakeEpoch, v.hdr.bedEpoch + 200 * 60);
+    EXPECT_EQ(v.hdr.wornMin, 200);
     EXPECT_EQ(v.hdr.awakeMin + v.hdr.lightMin + v.hdr.deepMin, 200);
+    EXPECT_EQ(v.hdr.remMin, 0);
     EXPECT_EQ(v.hdr.hrMin, 60);
     EXPECT_EQ(v.hdr.hrAvg, 60);
     EXPECT_EQ(v.hdr.hrMax, 60);
     EXPECT_EQ(v.hdr.hrCoverage, 100);
     EXPECT_EQ(v.hdr.flags, 0);
+    EXPECT_EQ(v.hdr.trailerOffset, 0u);
 
     auto idx = readIndex(h);
     ASSERT_EQ(idx.size(), 1u);
@@ -119,6 +145,65 @@ TEST(Session, ClosedNightIsArchivedIndexedAndExported)
     EXPECT_TRUE(fit.crcValid());
     auto recs = fit.withGlobal(SDK::Fit::mesgNum(SDK::Fit::MesgNum::Record));
     EXPECT_EQ(recs.size(), static_cast<size_t>(epochsFor(200)));
+}
+
+TEST(Session, PeriodLeavesOutTheEveningAndTheMorning)
+{
+    ServiceHarness h;
+    h.peer.startTracking();
+    for (int i = 0; i < epochsFor(60); ++i) {
+        h.epoch(4, {75});                    // up and about
+    }
+    runNight(h, epochsFor(240), 60);         // asleep
+    for (int i = 0; i < epochsFor(30); ++i) {
+        h.epoch(4, {80});                    // up again
+    }
+    h.peer.stopTracking();
+
+    NightView v(h.read(kLastFile));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.epochCount, epochsFor(330));
+    EXPECT_EQ(v.hdr.wornMin, 330);
+    EXPECT_EQ(v.hdr.sleepStart, kBed + 60 * 60);
+    EXPECT_EQ(v.hdr.sleepEnd, kBed + 300 * 60);
+    EXPECT_EQ(v.hdr.totalMin, 240);
+    EXPECT_EQ(v.hdr.awakeMin, 0);
+    EXPECT_EQ(v.hdr.hrMin, 60);  // the evening's 75 and morning's 80 don't count
+    EXPECT_EQ(v.hdr.hrMax, 60);
+
+    // Index and FIT carry the period, not the session.
+    auto idx = readIndex(h);
+    ASSERT_EQ(idx.size(), 1u);
+    EXPECT_EQ(idx[0].bedMin, 0);              // 00:00
+    EXPECT_EQ(idx[0].wakeMin, 4 * 60);        // 04:00
+    EXPECT_EQ(idx[0].totalMin, 240);
+    const char* fitPath = "Activity/202609/activity_20260916T000000.fit";
+    ASSERT_TRUE(h.exists(fitPath));
+    std::string raw = h.read(fitPath);
+    std::vector<uint8_t> bytes(raw.begin(), raw.end());
+    testfit::FitReader fit(bytes);
+    ASSERT_TRUE(fit.ok());
+    EXPECT_EQ(fit.withGlobal(SDK::Fit::mesgNum(SDK::Fit::MesgNum::Record)).size(),
+              static_cast<size_t>(epochsFor(240)));
+}
+
+TEST(Session, WornNightWithoutSleepIsKeptWithNoPeriod)
+{
+    ServiceHarness h;
+    h.peer.startTracking();
+    for (int i = 0; i < epochsFor(200); ++i) {
+        h.epoch(1, {70});  // restless all night: never 22 quiet of 24
+    }
+    h.peer.stopTracking();
+
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.sleepStart, 0u);
+    EXPECT_EQ(v.hdr.sleepEnd, 0u);
+    EXPECT_EQ(v.hdr.totalMin, 0);
+    EXPECT_EQ(v.hdr.hrAvg, 0);
+    EXPECT_EQ(v.hdr.wornMin, 200);
+    EXPECT_FALSE(h.exists("Activity/202609/activity_20260915T230000.fit"));
 }
 
 TEST(Session, HeaderHrRangeIsP5ToP95OfEpochHr)
@@ -147,11 +232,11 @@ TEST(Session, HeaderHrRangeIsP5ToP95OfEpochHr)
     EXPECT_EQ(v.hdr.hrAvg, sum / n);
 }
 
-TEST(Session, ShortSessionIsDiscarded)
+TEST(Session, SessionWornUnderThreeHoursIsDiscarded)
 {
     ServiceHarness h;
     h.peer.startTracking();
-    runBareNight(h, epochsFor(kMinSaveMin) - 1);
+    runBareNight(h, epochsFor(kMinWornMin) - 1);
     h.peer.stopTracking();
 
     EXPECT_FALSE(h.exists(kCurrentFile));
@@ -160,30 +245,51 @@ TEST(Session, ShortSessionIsDiscarded)
     EXPECT_FALSE(h.exists(kIndexFile));
 }
 
-TEST(Session, SessionAtTheMinimumLengthIsKept)
+TEST(Session, SessionWornThreeHoursIsKept)
 {
     ServiceHarness h;
     h.peer.startTracking();
-    runBareNight(h, epochsFor(kMinSaveMin));
+    runBareNight(h, epochsFor(kMinWornMin));
     h.peer.stopTracking();
     EXPECT_TRUE(h.exists(dateFile(kBedDate)));
 }
 
-TEST(Session, MotionlessStretchOfTwoHoursIsDiscarded)
+TEST(Session, UnwornTimeDoesNotCountTowardTheThreeHours)
 {
-    // The 2026-09-05 bedside-table capture: long, "worn", never moved.
     ServiceHarness h;
     h.peer.startTracking();
-    h.epoch(1);
-    for (int i = 0; i < kMaxStillEpochs; ++i) {
+    runBareNight(h, epochsFor(150));
+    for (int i = 0; i < epochsFor(60); ++i) {
+        h.peer.setEpochWorn(false);
         h.epoch(0);
     }
-    runBareNight(h, epochsFor(120));
     h.peer.stopTracking();
-    EXPECT_FALSE(h.exists(dateFile(kBedDate)));
+    EXPECT_FALSE(h.exists(dateFile(kBedDate)));  // 210 min recorded, 150 worn
 }
 
-TEST(Session, StillStretchJustUnderTwoHoursIsKept)
+TEST(Session, MotionlessTwoHoursCountAsUnworn)
+{
+    // The 2026-09-05 bedside-table capture: "worn", never moved.
+    ServiceHarness h;
+    h.peer.startTracking();
+    runNight(h, epochsFor(200), 60);
+    h.epoch(1, {60});  // last movement on the wrist
+    for (int i = 0; i < kMaxStillEpochs; ++i) {
+        h.epoch(0, {48});
+    }
+    h.peer.stopTracking();
+
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.wornMin, 200);
+    for (int i = epochsFor(200) + 1; i < static_cast<int>(v.epochs.size()); ++i) {
+        ASSERT_TRUE(v.epochs[i].unworn()) << i;
+        ASSERT_EQ(v.epochs[i].hrBpm(), 0) << i;
+    }
+    EXPECT_EQ(v.hdr.hrMin, 60);  // the table's 48 bpm is gone
+}
+
+TEST(Session, StillStretchJustUnderTwoHoursStaysWorn)
 {
     ServiceHarness h;
     h.peer.startTracking();
@@ -191,9 +297,11 @@ TEST(Session, StillStretchJustUnderTwoHoursIsKept)
     for (int i = 0; i < kMaxStillEpochs - 1; ++i) {
         h.epoch(0);
     }
-    runBareNight(h, epochsFor(120));
+    runBareNight(h, epochsFor(60));
     h.peer.stopTracking();
-    EXPECT_TRUE(h.exists(dateFile(kBedDate)));
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.wornMin, v.hdr.epochCount * kEpochSec / 60);
 }
 
 TEST(Session, RetrackedDateReplacesTheEarlierNight)
@@ -201,12 +309,12 @@ TEST(Session, RetrackedDateReplacesTheEarlierNight)
     ServiceHarness h;
     h.peer.startTracking();
     runBareNight(h, epochsFor(190));
-    h.peer.stopTracking();
+    h.peer.stopTracking(Flags::kManual);
 
-    HostClock::set(kBed + 30 * 60);  // same evening, later start
-    h.peer.startTracking();
+    HostClock::set(kBed + 30 * 60);  // same evening, started again by hand
+    h.peer.startTracking(true);
     runBareNight(h, epochsFor(240));
-    h.peer.stopTracking();
+    h.peer.stopTracking(Flags::kManual);
 
     auto idx = readIndex(h);
     ASSERT_EQ(idx.size(), 1u);
@@ -220,7 +328,7 @@ TEST(Session, IndexKeepsTheNewestFourteenNightsNewestFirst)
     for (int d = 0; d < kMaxNights + 2; ++d) {
         HostClock::set(kBed + d * 86400);
         h.peer.startTracking();
-        runBareNight(h, epochsFor(kMinSaveMin));
+        runBareNight(h, epochsFor(kMinWornMin));
         h.peer.stopTracking();
     }
 
@@ -238,7 +346,7 @@ TEST(Session, CorruptIndexIsRebuiltFromScratch)
     ServiceHarness h;
     h.k.fileSystem.seedFile(kIndexFile, "garbage-not-an-index");
     h.peer.startTracking();
-    runBareNight(h, epochsFor(kMinSaveMin));
+    runBareNight(h, epochsFor(kMinWornMin));
     h.peer.stopTracking();
 
     auto idx = readIndex(h);
@@ -265,12 +373,97 @@ struct Loop : ::testing::Test {
 
 } // namespace
 
-TEST_F(Loop, SustainedMotionAfterRealSleepAutoWakes)
+// Default window 21:00-09:00. kMorning: 05:00, four hours before its end.
+constexpr std::time_t kMorning = kBed + 6 * 3600;
+constexpr std::time_t kWindowEnd = kBed + 10 * 3600;
+
+TEST_F(Loop, WindowOpeningStartsTheRecording)
 {
+    HostClock::set(kBed - 2 * 3600 - 60);  // 20:59
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    tick(0);  // 20:59:30
+    EXPECT_FALSE(p.tracking());
+    tick(0);  // 21:00:00
+    ASSERT_TRUE(p.tracking());
+    NightView v(h.read(kCurrentFile));
+    EXPECT_EQ(v.hdr.dateKey, kBedDate);
+    EXPECT_EQ(v.hdr.sessionStart, static_cast<uint32_t>(kBed - 2 * 3600));
+    EXPECT_EQ(v.hdr.flags, 0);
+}
+
+TEST_F(Loop, NothingRecordsOutsideTheWindow)
+{
+    HostClock::set(kBed - 8 * 3600);  // 15:00
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    for (int i = 0; i < epochsFor(120); ++i) {
+        tick(0);
+    }
+    EXPECT_FALSE(p.tracking());
+}
+
+TEST_F(Loop, BootInsideTheWindowStartsRightAway)
+{
+    HostClock::set(kBed + 3 * 3600);  // 02:00
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    tick(0);
+    ASSERT_TRUE(p.tracking());
+    EXPECT_EQ(NightView(h.read(kCurrentFile)).hdr.dateKey, kBedDate);
+}
+
+TEST_F(Loop, SettingsFileMovesTheWindow)
+{
+    h.k.fileSystem.seedFile(kSettingsFile,
+        R"({"v":1,"windowStartMin":1320,"windowEndMin":480})");  // 22:00-08:00
+    HostClock::set(kBed - 3600 - 60);  // 21:59
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    tick(0);
+    EXPECT_FALSE(p.tracking());
+    EXPECT_EQ(p.windowStartMin(), 22 * 60);
+    EXPECT_EQ(p.windowEndMin(), 8 * 60);
+    tick(0);  // 22:00
+    ASSERT_TRUE(p.tracking());
+    EXPECT_EQ(p.closeAt(), kBed + 9 * 3600);  // 08:00
+}
+
+TEST_F(Loop, SettingsOutsideFourToSixteenHoursAreIgnored)
+{
+    h.k.fileSystem.seedFile(kSettingsFile,
+        R"({"v":1,"windowStartMin":1320,"windowEndMin":1380})");  // 1 h
+    p.loadSettings();
+    EXPECT_EQ(p.windowStartMin(), kWindowStartDefaultMin);
+    EXPECT_EQ(p.windowEndMin(), kWindowEndDefaultMin);
+
+    h.k.fileSystem.seedFile(kSettingsFile, "{not json");
+    p.loadSettings();
+    EXPECT_EQ(p.windowStartMin(), kWindowStartDefaultMin);
+}
+
+TEST_F(Loop, AwakeAtTheWindowEndClosesAtTheEnd)
+{
+    HostClock::set(kMorning);
     p.startTracking();
-    for (int i = 0; i < epochsFor(200); ++i) {
+    for (int i = 0; i < epochsFor(220); ++i) {
         tick(i % 30 == 0 ? 1 : 0);
-        ASSERT_TRUE(p.tracking()) << "woke early at epoch " << i;
+    }
+    for (int i = 0; i < epochsFor(20) - 1; ++i) {
+        tick(2);  // up from 08:40
+        ASSERT_TRUE(p.tracking()) << i;
+    }
+    tick(2);  // 09:00
+    EXPECT_FALSE(p.tracking());
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.sessionEnd, static_cast<uint32_t>(kWindowEnd));
+    EXPECT_EQ(v.hdr.flags, 0);
+}
+
+TEST_F(Loop, StillAsleepAtTheWindowEndRecordsOnUntilWake)
+{
+    HostClock::set(kMorning);
+    p.startTracking();
+    for (int i = 0; i < epochsFor(270); ++i) {
+        tick(i % 30 == 0 ? 1 : 0);  // asleep until 09:30
+        ASSERT_TRUE(p.tracking()) << i;
     }
     for (int i = 0; i < kWakeMinActiveEpochs - 1; ++i) {
         tick(1);
@@ -278,45 +471,98 @@ TEST_F(Loop, SustainedMotionAfterRealSleepAutoWakes)
     }
     tick(1);  // 16th active epoch in the trailing 20
     EXPECT_FALSE(p.tracking());
-    EXPECT_EQ(NightView(h.read(dateFile(kBedDate))).hdr.flags, Flags::kAutoWake);
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.flags, Flags::kAutoWake);
+    EXPECT_GT(v.hdr.sessionEnd, static_cast<uint32_t>(kWindowEnd));
+    EXPECT_EQ(v.hdr.sleepEnd, kWindowEnd + 30 * 60);  // the first active epoch
 }
 
-TEST_F(Loop, NoAutoWakeWithoutRealStillnessFirst)
+TEST_F(Loop, OverrunStopsTwoHoursPastTheWindow)
 {
+    HostClock::set(kMorning);
     p.startTracking();
-    // Restless from the start: never a quiet epoch, so never "slept".
-    for (int i = 0; i < epochsFor(120); ++i) {
-        tick(1);
+    for (int i = 0; i < epochsFor(240 + kOverrunMaxMin) - 1; ++i) {
+        tick(i % 30 == 0 ? 1 : 0);
+        ASSERT_TRUE(p.tracking()) << i;
     }
+    tick(0);  // 11:00
+    EXPECT_FALSE(p.tracking());
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.flags, Flags::kOverrunCap);
+    EXPECT_EQ(v.hdr.sessionEnd, kWindowEnd + kOverrunMaxMin * 60);
+}
+
+TEST_F(Loop, ManualStopIsNotUndoneByTheWindow)
+{
+    p.startTracking();  // 23:00, inside the window
+    for (int i = 0; i < epochsFor(200); ++i) {
+        tick(i % 30 == 0 ? 1 : 0);
+    }
+    p.stopTracking(Flags::kManual);
+    ASSERT_FALSE(p.tracking());
+    EXPECT_EQ(NightView(h.read(dateFile(kBedDate))).hdr.flags, Flags::kManual);
+    for (int i = 0; i < epochsFor(60); ++i) {
+        tick(0);
+    }
+    EXPECT_FALSE(p.tracking());
+}
+
+namespace {
+
+std::string archivedNight(std::time_t start, std::time_t end)
+{
+    SessionHeader hdr{};
+    std::memcpy(hdr.magic, "SLP2", 4);
+    hdr.dateKey = kBedDate;
+    hdr.sessionStart = static_cast<uint32_t>(start);
+    hdr.sessionEnd = static_cast<uint32_t>(end);
+    hdr.headerSize = sizeof(SessionHeader);
+    return std::string(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+}
+
+} // namespace
+
+TEST_F(Loop, RecordedNightIsNotRestartedAfterAReboot)
+{
+    // Booted at 01:00 with tonight's night already archived (stopped by
+    // hand at 00:30): the window stays done.
+    h.k.fileSystem.seedFile(dateFile(kBedDate), archivedNight(kBed - 7200, kBed + 5400));
+    HostClock::set(kBed + 2 * 3600);
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    tick(0);
+    EXPECT_FALSE(p.tracking());
+}
+
+TEST_F(Loop, DaytimeNapDoesNotBlockTheNight)
+{
+    // A nap filed under today's date, ended before the window opened.
+    h.k.fileSystem.seedFile(dateFile(kBedDate), archivedNight(kBed - 10 * 3600, kBed - 6 * 3600));
+    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
+    tick(0);
     EXPECT_TRUE(p.tracking());
 }
 
-TEST_F(Loop, NoAutoWakeDuringTheSettleInGrace)
-{
-    p.startTracking();
-    for (int i = 0; i < kWakeMinQuietEpochs; ++i) {
-        tick(0);  // 30 min of stillness
-    }
-    for (int i = 0; i < kWakeWindowEpochs; ++i) {
-        tick(1);  // up again at 40 min: inside the 60 min grace
-    }
-    EXPECT_TRUE(p.tracking());
-}
-
-TEST_F(Loop, UnwornForThirtyMinutesAborts)
+TEST_F(Loop, UnwornEpochsAreMarkedAndNeverAbort)
 {
     p.startTracking();
     for (int i = 0; i < epochsFor(200); ++i) {
         tick(i % 30 == 0 ? 1 : 0);
     }
-    p.setUnwornSinceMs(h.k.system.nowMs);
-    for (int i = 0; i < epochsFor(kUnwornAbortSec / 60) - 1; ++i) {
+    p.setWorn(false);
+    p.setEpochWorn(false);
+    for (int i = 0; i < epochsFor(90); ++i) {
         tick(0);
-        ASSERT_TRUE(p.tracking());
+        ASSERT_TRUE(p.tracking()) << i;
     }
-    tick(0);
-    EXPECT_FALSE(p.tracking());
-    EXPECT_EQ(NightView(h.read(dateFile(kBedDate))).hdr.flags, Flags::kAbortedUnworn);
+    p.flush();
+    NightView v(h.read(kCurrentFile));
+    ASSERT_EQ(v.epochs.size(), static_cast<size_t>(epochsFor(290)));
+    for (int i = epochsFor(200); i < epochsFor(290); ++i) {
+        ASSERT_TRUE(v.epochs[i].unworn()) << i;
+    }
+    EXPECT_FALSE(v.epochs[epochsFor(200) - 1].unworn());
 }
 
 TEST_F(Loop, CriticalBatteryAborts)
@@ -332,53 +578,4 @@ TEST_F(Loop, CriticalBatteryAborts)
     tick(0);
     EXPECT_FALSE(p.tracking());
     EXPECT_EQ(NightView(h.read(dateFile(kBedDate))).hdr.flags, Flags::kAbortedBattery);
-}
-
-TEST_F(Loop, QuietWornEveningAutoStartsWithBackdatedBed)
-{
-    p.setWorn(true);
-    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
-    for (int i = 0; i < 10; ++i) {
-        tick(5);  // moving about
-    }
-    for (int i = 0; i < kOnsetMinQuietEpochs - 1; ++i) {
-        tick(0);
-        ASSERT_FALSE(p.tracking());
-    }
-    tick(0);  // 22 quiet of the trailing 24
-    ASSERT_TRUE(p.tracking());
-
-    // Bed backdated to just after the last significant motion.
-    std::time_t now = HostClock::now();
-    EXPECT_EQ(p.bedEpoch(), now - kOnsetMinQuietEpochs * static_cast<std::time_t>(kEpochSec));
-    // Backfilled as LIGHT (part already flushed: the buffer holds 20).
-    EXPECT_EQ(p.flushedEpochs() + p.bufferedEpochs(), kOnsetMinQuietEpochs);
-    p.flush();
-    NightView v(h.read(kCurrentFile));
-    ASSERT_EQ(v.epochs.size(), static_cast<size_t>(kOnsetMinQuietEpochs));
-    for (const auto& e : v.epochs) {
-        EXPECT_EQ(e.stage(), Stage::LIGHT);
-        EXPECT_EQ(e.hrBpm(), 0);
-    }
-}
-
-TEST_F(Loop, NoAutoStartOutsideTheArmingWindow)
-{
-    HostClock::set(kBed - 8 * 3600);  // 15:00
-    p.setWorn(true);
-    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
-    for (int i = 0; i < kOnsetRingEpochs; ++i) {
-        tick(0);
-    }
-    EXPECT_FALSE(p.tracking());
-}
-
-TEST_F(Loop, NoAutoStartWhenNotWorn)
-{
-    p.setWorn(false);
-    p.setNextEpochCloseMs(h.k.system.nowMs + kEpochSec * 1000);
-    for (int i = 0; i < kOnsetRingEpochs; ++i) {
-        tick(0);
-    }
-    EXPECT_FALSE(p.tracking());
 }

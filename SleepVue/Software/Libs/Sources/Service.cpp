@@ -6,8 +6,11 @@
 #include "SDK/SensorLayer/DataParsers/SensorDataParserTouch.hpp"
 #include "SDK/SensorLayer/DataParsers/SensorDataParserBatteryLevel.hpp"
 
+#include "SDK/JSON/JsonStreamReader.hpp"
+
 #include "Service.hpp"
 #include "SleepFitWriter.hpp"
+#include "SleepPeriod.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +42,7 @@ Service::Service(SDK::Kernel& kernel)
     , mSensorTouch(SDK::Sensor::Type::TOUCH_DETECT, 0.0f)
     , mSensorBattery(SDK::Sensor::Type::BATTERY_LEVEL, 300.0f)
     , mBedEpoch(0)
+    , mSessionKey(0)
     , mSessionStartMs(0)
     , mNextEpochCloseMs(0)
     , mEpochMovement(0)
@@ -60,18 +64,18 @@ Service::Service(SDK::Kernel& kernel)
     , mWakeWindowIdx(0)
     , mWakeWindowCount(0)
     , mWakeActiveSum(0)
-    , mQuietEpochs(0)
-    , mOnsetRing{}
-    , mOnsetRingIdx(0)
-    , mOnsetRingCount(0)
-    , mWornNow(false)
+    // Worn until TOUCH_DETECT says otherwise: a missing touch event must
+    // not turn a night into unworn epochs (stillness is caught at close).
+    , mWornNow(true)
+    , mEpochWorn(true)
+    , mWindowStartMin(Sleep::Config::kWindowStartDefaultMin)
+    , mWindowEndMin(Sleep::Config::kWindowEndDefaultMin)
+    , mSessionCloseAt(0)
+    , mOverrun(false)
+    , mDoneWindowKey(0)
     , mEpochBufCount(0)
     , mFlushedEpochs(0)
-    , mAwakeEpochs(0)
-    , mLightEpochs(0)
-    , mDeepEpochs(0)
     , mLiveHr(0)
-    , mUnwornSinceMs(0)
     , mBatteryPct(0xFF)
     , mCloseFlags(0)
     , mHasSummary(false)
@@ -97,12 +101,14 @@ void Service::run()
 {
     LOG_INFO("thread started\n");
 
-    recoverInterruptedSession();
+    loadSettings();
+    if (!recoverInterruptedSession()) {
+        mNextEpochCloseMs = mKernel.sys.getTimeMs() + Sleep::Config::kEpochSec * 1000;
+    }
     mHasSummary = mKernel.fs.exist(Sleep::kLastFile);
 
-    // IDLE arming: motion + touch run in both states (auto-start).
-    // HR + battery join only while TRACKING.
-    mNextEpochCloseMs = mKernel.sys.getTimeMs() + Sleep::Config::kEpochSec * 1000;
+    // Motion + touch run in both states (worn state, wake rule); HR +
+    // battery join only while TRACKING.
     mSensorMotion.connect();
     mSensorTouch.connect();
 
@@ -115,10 +121,10 @@ void Service::run()
                 case SDK::MessageType::COMMAND_APP_STOP:
                     LOG_INFO("Force exit from the application\n");
                     if (mState == CustomMessage::TrackingState::TRACKING) {
-                        // Power-off / USB mass-storage: bank the night.
+                        // Power-off / USB mass-storage: bank the epochs and
+                        // leave slp_cur.bin — the next boot resumes it if
+                        // the window is still open, else closes it out.
                         flushEpochs();
-                        mCloseFlags |= Sleep::Flags::kInterrupted;
-                        finalizeSessionFile();
                     }
                     // We must release message because this is the last event.
                     mKernel.comm.releaseMessage(msg);
@@ -142,10 +148,10 @@ void Service::run()
 
                 case CustomMessage::TRACKING_TOGGLE:
                     if (mState == CustomMessage::TrackingState::TRACKING) {
-                        mCloseFlags = 0;
+                        mCloseFlags |= Sleep::Flags::kManual;
                         stopTracking();
                     } else {
-                        startTracking(0);
+                        startTracking(true);
                     }
                     sendSessionState();
                     break;
@@ -194,7 +200,7 @@ void Service::onStopGUI()
 
 void Service::handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data)
 {
-    // Motion + touch are needed in IDLE too (auto-start arming).
+    // Motion + touch run in IDLE too (worn state carries into the session).
     if (mSensorMotion.matchesDriver(handle)) {
         for (uint16_t i = 0; i < data.size(); ++i) {
             SDK::SensorDataParser::MotionDetect p(data[i]);
@@ -221,12 +227,17 @@ void Service::handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data)
         SDK::SensorDataParser::Touch p(data[0]);
         if (p.isDataValid()) {
             mWornNow = p.isTouched();
-            if (mState == CustomMessage::TrackingState::TRACKING) {
-                if (mWornNow) {
-                    mUnwornSinceMs = 0;
-                } else if (mUnwornSinceMs == 0) {
-                    mUnwornSinceMs = mKernel.sys.getTimeMs();
-                }
+            if (mWornNow) {
+                mEpochWorn = true;
+            }
+            if (Sleep::Config::kBeatProbeEnabled
+                    && mState == CustomMessage::TrackingState::TRACKING) {
+                // Worn-state trail: the replay needs it for unworn epochs.
+                char line[40];
+                snprintf(line, sizeof(line), "T,%lu,%u\n",
+                         static_cast<unsigned long>(time(nullptr)),
+                         mWornNow ? 1u : 0u);
+                probeLine(line);
             }
         }
         return;
@@ -258,32 +269,6 @@ void Service::handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data)
         return;
     }
 
-    if (mSensorMotion.matchesDriver(handle)) {
-        for (uint16_t i = 0; i < data.size(); ++i) {
-            SDK::SensorDataParser::MotionDetect p(data[i]);
-            if (p.isDataValid()) {
-                auto id = p.getID();
-                if (id == SDK::SensorDataParser::MotionDetect::Motion::MOTION
-                        || id == SDK::SensorDataParser::MotionDetect::Motion::SIG_MOTION) {
-                    mEpochMovement++;
-                }
-            }
-        }
-        return;
-    }
-
-    if (mSensorTouch.matchesDriver(handle)) {
-        SDK::SensorDataParser::Touch p(data[0]);
-        if (p.isDataValid()) {
-            if (p.isTouched()) {
-                mUnwornSinceMs = 0;
-            } else if (mUnwornSinceMs == 0) {
-                mUnwornSinceMs = mKernel.sys.getTimeMs();
-            }
-        }
-        return;
-    }
-
     if (mSensorBattery.matchesDriver(handle)) {
         SDK::SensorDataParser::BatteryLevel p(data[0]);
         if (p.isDataValid()) {
@@ -301,79 +286,35 @@ void Service::handleSensorData(uint16_t handle, SDK::Sensor::DataBatch& data)
 
 void Service::idleEpochClosed()
 {
-    // Motion history ring (60 min) — the onset rule's only input
-    // besides worn-state and the wall clock.
-    mOnsetRing[mOnsetRingIdx % Sleep::Config::kOnsetRingEpochs] = mEpochMovement;
-    ++mOnsetRingIdx;
-    if (mOnsetRingCount < Sleep::Config::kOnsetRingEpochs) {
-        ++mOnsetRingCount;
-    }
     mEpochMovement = 0;
     resetEpochHr();
+    mEpochWorn = mWornNow;
 
-    if (mOnsetRingCount < Sleep::Config::kOnsetWindowEpochs || !mWornNow) {
+    // The phone may have written new settings over FTS; they apply from
+    // the next session on, never to a running one.
+    loadSettings();
+
+    std::time_t now = time(nullptr);
+    std::time_t windowStart = 0;
+    uint32_t key = 0;
+    if (!windowAt(now, windowStart, key) || key == mDoneWindowKey) {
         return;
     }
-
-    // Night arming window (wraps midnight, e.g. 20:00 -> 03:00).
-    uint16_t tod = localMinutes(time(nullptr));
-    bool armed = (Sleep::Config::kArmStartMin <= Sleep::Config::kArmEndMin)
-        ? (tod >= Sleep::Config::kArmStartMin && tod < Sleep::Config::kArmEndMin)
-        : (tod >= Sleep::Config::kArmStartMin || tod < Sleep::Config::kArmEndMin);
-    if (!armed) {
+    if (windowRecorded(key, windowStart)) {
+        mDoneWindowKey = key;
         return;
     }
-
-    uint16_t quiet = 0;
-    for (uint16_t k = 0; k < Sleep::Config::kOnsetWindowEpochs; ++k) {
-        uint16_t idx = (mOnsetRingIdx - 1 - k + Sleep::Config::kOnsetRingEpochs)
-                       % Sleep::Config::kOnsetRingEpochs;
-        if (mOnsetRing[idx] == 0) {
-            ++quiet;
-        }
-    }
-    if (quiet < Sleep::Config::kOnsetMinQuietEpochs) {
-        return;
-    }
-
-    // Onset! Bed = just after the last significant motion (mv >= 2),
-    // backdated at most kBackfillMaxEpochs.
-    uint16_t back = 0;
-    while (back < mOnsetRingCount && back < Sleep::Config::kBackfillMaxEpochs) {
-        uint16_t idx = (mOnsetRingIdx - 1 - back + Sleep::Config::kOnsetRingEpochs)
-                       % Sleep::Config::kOnsetRingEpochs;
-        if (mOnsetRing[idx] >= 2) {
-            break;
-        }
-        ++back;
-    }
-    LOG_INFO("auto-start: onset (quiet %u), backdating %u epochs\n", quiet, back);
-
-    startTracking(back * Sleep::Config::kEpochSec);
-
-    // Backfill the quiet stretch as LIGHT epochs through the normal
-    // path, so the night file spans bed -> wake coherently.
-    for (uint16_t e = 0; e < back; ++e) {
-        mEpochMovement = 0;
-        resetEpochHr();
-        closeCurrentEpoch();
-    }
+    LOG_INFO("recording window open (night %lu)\n", static_cast<unsigned long>(key));
+    startTracking(false);
 }
 
 // ------------------------------------------------------------- state flow
 
-void Service::startTracking(uint32_t backdateSec)
+void Service::resetLiveState()
 {
-    LOG_INFO("start tracking (backdate %lus)\n",
-             static_cast<unsigned long>(backdateSec));
-
-    mState = CustomMessage::TrackingState::TRACKING;
-    mBedEpoch = time(nullptr) - backdateSec;
-    mSessionStartMs = mKernel.sys.getTimeMs() - backdateSec * 1000;
-    mNextEpochCloseMs = mKernel.sys.getTimeMs() + Sleep::Config::kEpochSec * 1000;
-
     mEpochMovement = 0;
     resetEpochHr();
+    mEpochWorn = mWornNow;
     mHrLastBpm = 0;
     mHrLastMs = 0;
     mHrPendingBpm = 0;
@@ -388,20 +329,37 @@ void Service::startTracking(uint32_t backdateSec)
     mWakeWindowIdx = 0;
     mWakeWindowCount = 0;
     mWakeActiveSum = 0;
-    mQuietEpochs = 0;
     mEpochBufCount = 0;
-    mFlushedEpochs = 0;
-    mAwakeEpochs = mLightEpochs = mDeepEpochs = 0;
     mLiveHr = 0;
-    mUnwornSinceMs = 0;
-    mCloseFlags = 0;
+    mOverrun = false;
+}
 
-    // Placeholder header: real bedEpoch now, stats rewritten at close.
+void Service::startTracking(bool manual)
+{
+    LOG_INFO("start tracking (%s)\n", manual ? "manual" : "window");
+
+    std::time_t now = time(nullptr);
+    std::time_t windowStart = 0;
+    uint32_t key = 0;
+
+    mState = CustomMessage::TrackingState::TRACKING;
+    mBedEpoch = now;
+    mSessionKey = windowAt(now, windowStart, key) ? key : localDateKey(now);
+    mSessionCloseAt = closeTimeFor(now);
+    mSessionStartMs = mKernel.sys.getTimeMs();
+    mNextEpochCloseMs = mSessionStartMs + Sleep::Config::kEpochSec * 1000;
+    resetLiveState();
+    mFlushedEpochs = 0;
+    mCloseFlags = manual ? Sleep::Flags::kManual : 0;
+
+    // Placeholder header: session start now, stats rewritten at close.
     // This is what makes a crashed/interrupted night recoverable.
     Sleep::SessionHeader hdr{};
-    memcpy(hdr.magic, "SLP1", 4);
-    hdr.dateKey  = localDateKey(mBedEpoch);
-    hdr.bedEpoch = static_cast<uint32_t>(mBedEpoch);
+    memcpy(hdr.magic, "SLP2", 4);
+    hdr.dateKey      = mSessionKey;
+    hdr.sessionStart = static_cast<uint32_t>(mBedEpoch);
+    hdr.flags        = mCloseFlags;
+    hdr.headerSize   = sizeof(Sleep::SessionHeader);
 
     auto file = mKernel.fs.file(Sleep::kCurrentFile);
     if (file && file->open(true, true)) {
@@ -413,8 +371,8 @@ void Service::startTracking(uint32_t backdateSec)
         LOG_INFO("failed to create %s\n", Sleep::kCurrentFile);
     }
 
-    // Motion + touch stay connected across states (auto-start arming);
-    // HR + battery are TRACKING-only.
+    // Motion + touch stay connected across states; HR + battery are
+    // TRACKING-only.
     mSensorHr.connect();
     mSensorBattery.connect();
 
@@ -455,10 +413,25 @@ void Service::stopTracking()
     mSensorHr.disconnect();
     mSensorBattery.disconnect();
 
+    // Closed while its own window is still open (manual stop, battery):
+    // that window's night is done — don't restart it.
+    std::time_t windowStart = 0;
+    uint32_t key = 0;
+    if (windowAt(time(nullptr), windowStart, key) && key == mSessionKey) {
+        mDoneWindowKey = key;
+    }
+
     flushEpochs();
     finalizeSessionFile();
 
     mState = CustomMessage::TrackingState::IDLE;
+}
+
+bool Service::asleepNow() const
+{
+    return mWornNow
+        && mWakeWindowCount >= Sleep::Config::kWakeWindowEpochs
+        && mWakeActiveSum < Sleep::Config::kWakeMinActiveEpochs;
 }
 
 // ------------------------------------------------------- epoch processing
@@ -480,34 +453,58 @@ void Service::closeEpochsIfDue()
         return;
     }
 
-    // Safety aborts
-    if (mUnwornSinceMs != 0 && now - mUnwornSinceMs >= Sleep::Config::kUnwornAbortSec * 1000) {
-        LOG_INFO("aborting: unworn\n");
-        mCloseFlags |= Sleep::Flags::kAbortedUnworn;
-        stopTracking();
-        return;
-    }
+    // Safety abort
     if (mBatteryPct > 0 && mBatteryPct <= Sleep::Config::kBatteryAbortPct) {
         LOG_INFO("aborting: battery %u%%\n", mBatteryPct);
         mCloseFlags |= Sleep::Flags::kAbortedBattery;
         stopTracking();
         return;
     }
-
-    // Auto-wake: sustained motion in the trailing window, after the
-    // settle-in grace, and only if real stillness was seen this session.
-    if (mWakeWindowCount >= Sleep::Config::kWakeWindowEpochs
-            && mQuietEpochs >= Sleep::Config::kWakeMinQuietEpochs
-            && now - mSessionStartMs >= Sleep::Config::kWakeMinSessionMin * 60000
-            && mWakeActiveSum >= Sleep::Config::kWakeMinActiveEpochs) {
-        LOG_INFO("auto-wake: closing session\n");
-        mCloseFlags |= Sleep::Flags::kAutoWake;
+    if (mFlushedEpochs + mEpochBufCount >= Sleep::Config::kMaxSessionEpochs) {
+        LOG_INFO("closing: session at its RAM cap\n");
+        mCloseFlags |= Sleep::Flags::kOverrunCap;
         stopTracking();
+        return;
+    }
+
+    // Window end: close, unless still asleep — then keep recording until
+    // the wake rule fires, at most kOverrunMaxMin longer.
+    std::time_t wall = time(nullptr);
+    if (wall < mSessionCloseAt) {
+        return;
+    }
+    if (wall >= mSessionCloseAt
+                + static_cast<std::time_t>(Sleep::Config::kOverrunMaxMin) * 60) {
+        LOG_INFO("closing: overrun cap\n");
+        mCloseFlags |= Sleep::Flags::kOverrunCap;
+        stopTracking();
+        return;
+    }
+    if (!asleepNow()) {
+        LOG_INFO("closing: window end%s\n", mOverrun ? " (woke in overrun)" : "");
+        if (mOverrun) {
+            mCloseFlags |= Sleep::Flags::kAutoWake;
+        }
+        stopTracking();
+        return;
+    }
+    if (!mOverrun) {
+        LOG_INFO("window end: still asleep, recording on\n");
+        mOverrun = true;
     }
 }
 
 void Service::closeCurrentEpoch()
 {
+    // Off the wrist for the whole epoch: an unworn placeholder — no
+    // movement, no HR, no stage that counts — but "active" for the wake
+    // rule (a watch taken off in the morning means awake).
+    const bool unworn = !mEpochWorn;
+    if (unworn) {
+        mEpochMovement = 0;
+        resetEpochHr();
+    }
+
     // Epoch HR = upper median of the accepted samples (sorted[n/2]);
     // hr_filter_study.py computes the same, so a night's .bin must match
     // its prb replay byte-for-byte. Insertion sort: <= 32 values.
@@ -542,9 +539,9 @@ void Service::closeCurrentEpoch()
         ++mMoveWindowIdx;
     }
 
-    // Auto-wake window: per-epoch 0/1 "any motion", plus quiet tally.
+    // Wake rule window: per-epoch 0/1 "active" (any motion, or unworn).
     {
-        uint8_t active = mEpochMovement > 0 ? 1 : 0;
+        uint8_t active = (unworn || mEpochMovement > 0) ? 1 : 0;
         uint16_t idx = mWakeWindowIdx % Sleep::Config::kWakeWindowEpochs;
         if (mWakeWindowCount < Sleep::Config::kWakeWindowEpochs) {
             mWakeWindow[idx] = active;
@@ -556,9 +553,6 @@ void Service::closeCurrentEpoch()
             mWakeActiveSum += active;
         }
         ++mWakeWindowIdx;
-        if (mEpochMovement == 0) {
-            ++mQuietEpochs;
-        }
     }
 
     Sleep::Stage stage = classifyEpoch(mEpochMovement, hrMean);
@@ -586,20 +580,15 @@ void Service::closeCurrentEpoch()
         }
     }
 
-    switch (stage) {
-        case Sleep::Stage::AWAKE: ++mAwakeEpochs; break;
-        case Sleep::Stage::LIGHT: ++mLightEpochs; break;
-        case Sleep::Stage::DEEP:  ++mDeepEpochs;  break;
-    }
-
     if (mEpochBufCount < Sleep::Config::kFlushEveryEpochs) {
         // Quality byte: every accepted sample counts (buffered or not),
         // capped by pack() at 63.
         uint16_t accepted = static_cast<uint16_t>(mEpochHrCount) + mEpochHrExtra;
-        mEpochBuf[mEpochBufCount].bits =
-            Sleep::EpochRecord::pack(stage, mEpochMovement, hrMean, 0,
-                                     accepted > 63 ? 63 : static_cast<uint8_t>(accepted),
-                                     mEpochHrDropped);
+        mEpochBuf[mEpochBufCount].bits = unworn
+            ? Sleep::EpochRecord::packUnworn()
+            : Sleep::EpochRecord::pack(stage, mEpochMovement, hrMean, 0,
+                                       accepted > 63 ? 63 : static_cast<uint8_t>(accepted),
+                                       mEpochHrDropped);
         ++mEpochBufCount;
     }
     if (mEpochBufCount >= Sleep::Config::kFlushEveryEpochs) {
@@ -608,6 +597,7 @@ void Service::closeCurrentEpoch()
 
     mEpochMovement = 0;
     resetEpochHr();
+    mEpochWorn = mWornNow;
 }
 
 Sleep::Stage Service::classifyEpoch(uint8_t movement, uint8_t hrMean) const
@@ -726,113 +716,98 @@ void Service::flushEpochs()
     mEpochBufCount = 0;
 }
 
+uint16_t Service::loadCurrentSession(Sleep::SessionHeader& hdr)
+{
+    hdr = Sleep::SessionHeader{};
+    if (!readHeader(mKernel, Sleep::kCurrentFile, hdr)) {
+        return 0;
+    }
+    auto file = mKernel.fs.file(Sleep::kCurrentFile);
+    if (!file || !file->open(false)) {
+        return 0;
+    }
+    size_t size = file->size();
+    uint32_t n = size > hdr.headerSize
+        ? (size - hdr.headerSize) / sizeof(Sleep::EpochRecord) : 0;
+    if (n > Sleep::Config::kMaxSessionEpochs) {
+        n = Sleep::Config::kMaxSessionEpochs;
+    }
+    file->seek(hdr.headerSize);
+    size_t br = 0;
+    if (n > 0 && !file->read(reinterpret_cast<char*>(mCloseRecs),
+                             n * sizeof(Sleep::EpochRecord), br)) {
+        br = 0;
+    }
+    file->close();
+    return static_cast<uint16_t>(br / sizeof(Sleep::EpochRecord));
+}
+
 void Service::finalizeSessionFile()
 {
-    uint16_t epochCount = mFlushedEpochs;
-
-    // Recompute header totals from the records on flash — this same path
-    // serves a normal close and boot recovery after interruption.
+    // The records on flash are the truth — this same path serves a
+    // normal close and boot recovery after interruption (SLP1 files from
+    // pre-0.10.0 firmware included: they come out as SLP2).
     Sleep::SessionHeader hdr{};
-    uint16_t stillMax = 0;  // longest motion-free run, in epochs
-    {
-        auto file = mKernel.fs.file(Sleep::kCurrentFile);
-        if (!file || !file->open(false)) {
-            LOG_INFO("finalize: open failed\n");
-            return;
-        }
-        size_t br = 0;
-        file->read(reinterpret_cast<char*>(&hdr), sizeof(hdr), br);
-
-        uint16_t awake = 0, light = 0, deep = 0;
-        uint32_t hrSum = 0, hrN = 0;
-        uint16_t hrHist[256] = {};  // valid epoch HR histogram -> P5/P95
-        uint16_t stillRun = 0;
-
-        Sleep::EpochRecord rec{};
-        for (uint16_t i = 0; i < epochCount; ++i) {
-            size_t r = 0;
-            if (!file->read(reinterpret_cast<char*>(&rec), sizeof(rec), r) || r != sizeof(rec)) {
-                epochCount = i; // truncated file: close out what we have
-                break;
-            }
-            switch (rec.stage()) {
-                case Sleep::Stage::AWAKE: ++awake; break;
-                case Sleep::Stage::LIGHT: ++light; break;
-                case Sleep::Stage::DEEP:  ++deep;  break;
-            }
-            if (rec.movement() == 0) {
-                if (++stillRun > stillMax) {
-                    stillMax = stillRun;
-                }
-            } else {
-                stillRun = 0;
-            }
-            uint8_t bpm = rec.hrBpm();
-            if (bpm > 0) {
-                hrSum += bpm;
-                ++hrN;
-                ++hrHist[bpm];
-            }
-        }
-        file->close();
-
-        // Night HR range (ADR-0005): P5/P95 of the valid epoch HRs with
-        // the shared rank rule sorted[(p*(n-1))/100] — the k-th smallest
-        // read off the histogram. Mirrored by NightFile.swift,
-        // plot_night.py and hr_filter_study.py.
-        uint8_t hrP5 = 0, hrP95 = 0;
-        if (hrN > 0) {
-            uint32_t rank5 = (5 * (hrN - 1)) / 100, rank95 = (95 * (hrN - 1)) / 100;
-            uint32_t seen = 0;
-            for (uint16_t b = 1; b < 256; ++b) {
-                seen += hrHist[b];
-                if (hrP5 == 0 && seen > rank5) hrP5 = static_cast<uint8_t>(b);
-                if (seen > rank95) { hrP95 = static_cast<uint8_t>(b); break; }
-            }
-        }
-
-        hdr.epochCount = epochCount;
-        hdr.wakeEpoch  = hdr.bedEpoch + epochCount * Sleep::Config::kEpochSec;
-        hdr.totalMin   = epochCount * Sleep::Config::kEpochSec / 60;
-        hdr.awakeMin   = awake * Sleep::Config::kEpochSec / 60;
-        hdr.lightMin   = light * Sleep::Config::kEpochSec / 60;
-        hdr.deepMin    = deep * Sleep::Config::kEpochSec / 60;
-        hdr.hrMin = hrP5;
-        hdr.hrAvg = hrN > 0 ? static_cast<uint8_t>(hrSum / hrN) : 0;
-        hdr.hrMax = hrP95;
-        hdr.hrCoverage = epochCount > 0
-            ? static_cast<uint8_t>((hrN * 100) / epochCount) : 0;
-        hdr.flags |= mCloseFlags;
-    }
-
-    if (epochCount == 0 || hdr.totalMin < Sleep::Config::kMinSaveMin
-            || stillMax >= Sleep::Config::kMaxStillEpochs) {
-        // Too short to be a night — or never moved: couch capture,
-        // bench test, nap, or the watch left lying somewhere perfectly
-        // still (a bedside table fools TOUCH_DETECT and feeds the HR
-        // sensor garbage). One real night per date is the app's model —
-        // discard quietly.
-        LOG_INFO("discarding session (%u min, longest still %u min)\n",
-                 hdr.totalMin,
-                 stillMax * Sleep::Config::kEpochSec / 60);
+    uint16_t n = loadCurrentSession(hdr);
+    if (hdr.magic[0] == 0) {
+        LOG_INFO("finalize: no readable session\n");
         mKernel.fs.remove(Sleep::kCurrentFile);
         return;
     }
 
-    // Rewrite the finalized header at offset 0.
-    {
-        auto file = mKernel.fs.file(Sleep::kCurrentFile);
-        if (file && file->open(true, false)) {
-            file->seek(0);
-            size_t bw = 0;
-            file->write(reinterpret_cast<const char*>(&hdr), sizeof(hdr), bw);
-            file->flush();
-            file->close();
-        }
+    // Close-time pass (ADR-0007): stillness as unworn, the sleep period,
+    // its restaging with a baseline from sleep onset, its totals.
+    Sleep::Period::markStillAsUnworn(mCloseRecs, n);
+    Sleep::Period::Span period = Sleep::Period::detect(mCloseRecs, n);
+    Sleep::Period::restage(mCloseRecs, n, period);
+    Sleep::Period::Stats st = Sleep::Period::summarize(mCloseRecs, n, period);
+
+    const uint32_t start = hdr.sessionStart;
+    memcpy(hdr.magic, "SLP2", 4);
+    hdr.epochCount = n;
+    hdr.sessionEnd = start + n * Sleep::Config::kEpochSec;
+    hdr.sleepStart = period.empty() ? 0 : start + period.start * Sleep::Config::kEpochSec;
+    hdr.sleepEnd   = period.empty() ? 0 : start + period.end * Sleep::Config::kEpochSec;
+    hdr.totalMin   = st.totalMin;
+    hdr.awakeMin   = st.awakeMin;
+    hdr.lightMin   = st.lightMin;
+    hdr.deepMin    = st.deepMin;
+    hdr.remMin     = st.remMin;
+    hdr.wornMin    = st.wornMin;
+    hdr.hrMin      = st.hrMin;
+    hdr.hrAvg      = st.hrAvg;
+    hdr.hrMax      = st.hrMax;
+    hdr.hrCoverage = st.hrCoverage;
+    hdr.flags     |= mCloseFlags;
+    hdr.headerSize = sizeof(Sleep::SessionHeader);
+    hdr.trailerOffset = 0;
+
+    if (n == 0 || st.wornMin < Sleep::Config::kMinWornMin) {
+        // Worn too little to be a night: an evening on the charger, a
+        // bench test, the watch lying still on a table. One real night
+        // per date is the app's model — discard quietly.
+        LOG_INFO("discarding session (%u epochs, worn %u min)\n", n, st.wornMin);
+        mKernel.fs.remove(Sleep::kCurrentFile);
+        return;
     }
 
-    // Phone-sync spike: also emit a workout-style FIT activity into
-    // Activity/YYYYMM/ (the folder the phone pulls over BLE FTS).
+    // Rewrite the whole file: restaged records, SLP2 header.
+    {
+        auto file = mKernel.fs.file(Sleep::kCurrentFile);
+        if (!file || !file->open(true, true)) {
+            LOG_INFO("finalize: rewrite failed\n");
+            return;
+        }
+        size_t bw = 0;
+        file->write(reinterpret_cast<const char*>(&hdr), sizeof(hdr), bw);
+        file->write(reinterpret_cast<const char*>(mCloseRecs),
+                    n * sizeof(Sleep::EpochRecord), bw);
+        file->flush();
+        file->close();
+    }
+
+    // Phone-sync spike: also emit a workout-style FIT activity of the
+    // sleep period into Activity/YYYYMM/ (the folder the phone pulls).
     SleepFitWriter::exportNight(mKernel, hdr);
 
     // Archive the night and refresh the "last night" copy the GUI reads.
@@ -845,7 +820,8 @@ void Service::finalizeSessionFile()
     mKernel.fs.remove(Sleep::kCurrentFile);
 
     mHasSummary = true;
-    LOG_INFO("session closed: %u epochs, deep %umin\n", epochCount, hdr.deepMin);
+    LOG_INFO("session closed: %u epochs, sleep %u min, deep %u min\n",
+             n, hdr.totalMin, hdr.deepMin);
 
     updateIndex(hdr);
     sendSummary();
@@ -892,10 +868,11 @@ void Service::updateIndex(const Sleep::SessionHeader& hdr)
     for (uint32_t i = kept; i > 0; --i) {
         slots[i] = slots[i - 1];
     }
+    // The sleep period's bed/wake (the session's when none was detected).
     Sleep::IndexSlot& s = slots[0];
     s.dateKey  = hdr.dateKey;
-    s.bedMin   = localMinutes(hdr.bedEpoch);
-    s.wakeMin  = localMinutes(hdr.wakeEpoch);
+    s.bedMin   = localMinutes(hdr.sleepStart ? hdr.sleepStart : hdr.sessionStart);
+    s.wakeMin  = localMinutes(hdr.sleepStart ? hdr.sleepEnd : hdr.sessionEnd);
     s.totalMin = hdr.totalMin;
     s.deepMin  = hdr.deepMin;
     s.lightMin = hdr.lightMin;
@@ -968,13 +945,13 @@ void Service::sendHistory()
     }
 }
 
-void Service::recoverInterruptedSession()
+bool Service::recoverInterruptedSession()
 {
     if (!mKernel.fs.exist(Sleep::kCurrentFile)) {
-        return;
+        return false;
     }
-    LOG_INFO("recovering interrupted session\n");
 
+    Sleep::SessionHeader hdr{};
     size_t size = 0;
     {
         auto file = mKernel.fs.file(Sleep::kCurrentFile);
@@ -983,16 +960,62 @@ void Service::recoverInterruptedSession()
             file->close();
         }
     }
-    if (size < sizeof(Sleep::SessionHeader)) {
+    if (!readHeader(mKernel, Sleep::kCurrentFile, hdr) || size < hdr.headerSize) {
+        LOG_INFO("dropping unreadable %s\n", Sleep::kCurrentFile);
         mKernel.fs.remove(Sleep::kCurrentFile);
-        return;
+        return false;
+    }
+    uint32_t records = (size - hdr.headerSize) / sizeof(Sleep::EpochRecord);
+
+    // Still inside the session's window (before its planned end): resume
+    // it, padding the downtime with unworn epochs, so a reboot or a USB
+    // connection doesn't split the night.
+    std::time_t now = time(nullptr);
+    std::time_t start = static_cast<std::time_t>(hdr.sessionStart);
+    std::time_t written = start + static_cast<std::time_t>(records) * Sleep::Config::kEpochSec;
+    bool slp2 = memcmp(hdr.magic, "SLP2", 4) == 0;
+    if (slp2 && now >= written && now < closeTimeFor(start)
+            && records < Sleep::Config::kMaxSessionEpochs) {
+        uint32_t gap = static_cast<uint32_t>((now - written) / Sleep::Config::kEpochSec);
+        if (records + gap > Sleep::Config::kMaxSessionEpochs - 1) {
+            gap = Sleep::Config::kMaxSessionEpochs - 1 - records;
+        }
+        LOG_INFO("resuming session (%lu epochs, %lu-epoch gap)\n",
+                 static_cast<unsigned long>(records), static_cast<unsigned long>(gap));
+
+        mState = CustomMessage::TrackingState::TRACKING;
+        mBedEpoch = start;
+        mSessionKey = hdr.dateKey;
+        mSessionCloseAt = closeTimeFor(start);
+        uint32_t nowMs = mKernel.sys.getTimeMs();
+        mSessionStartMs = nowMs - static_cast<uint32_t>(now - start) * 1000;
+        mNextEpochCloseMs = nowMs + Sleep::Config::kEpochSec * 1000;
+        resetLiveState();
+        mFlushedEpochs = static_cast<uint16_t>(records);
+        mCloseFlags = static_cast<uint8_t>((hdr.flags & Sleep::Flags::kManual)
+                                           | Sleep::Flags::kInterrupted);
+        for (uint32_t i = 0; i < gap; ++i) {
+            mEpochBuf[mEpochBufCount++].bits = Sleep::EpochRecord::packUnworn();
+            if (mEpochBufCount >= Sleep::Config::kFlushEveryEpochs) {
+                flushEpochs();
+            }
+        }
+        flushEpochs();
+
+        mSensorHr.connect();
+        mSensorBattery.connect();
+        // The probe trail continues in the same file (appended, not reset).
+        snprintf(mProbeFile, sizeof(mProbeFile), "prb_%08lu.csv",
+                 static_cast<unsigned long>(hdr.dateKey));
+        return true;
     }
 
-    mFlushedEpochs = (size - sizeof(Sleep::SessionHeader)) / sizeof(Sleep::EpochRecord);
+    LOG_INFO("closing out interrupted session\n");
     mCloseFlags = Sleep::Flags::kInterrupted;
     finalizeSessionFile();
     mFlushedEpochs = 0;
     mCloseFlags = 0;
+    return false;
 }
 
 // --------------------------------------------------------------- GUI push
@@ -1007,9 +1030,14 @@ void Service::sendSessionState()
     d.aborted = mCloseFlags;
     d.liveHr = mLiveHr;
     d.hasSummary = mHasSummary ? 1 : 0;
+    d.windowStartMin = mWindowStartMin;
+    d.windowEndMin = mWindowEndMin;
     if (mState == CustomMessage::TrackingState::TRACKING) {
         d.elapsedMin = static_cast<uint16_t>(
             (mKernel.sys.getTimeMs() - mSessionStartMs) / 60000);
+        d.untilMin = localMinutes(mOverrun
+            ? mSessionCloseAt + static_cast<std::time_t>(Sleep::Config::kOverrunMaxMin) * 60
+            : mSessionCloseAt);
     }
     SDK::send_msg<CustomMessage::SessionState>(mKernel, d);
 }
@@ -1025,8 +1053,8 @@ void Service::sendSummary()
     }
     CustomMessage::SleepSummaryData d{};
     d.dateKey  = hdr.dateKey;
-    d.bedMin   = localMinutes(hdr.bedEpoch);
-    d.wakeMin  = localMinutes(hdr.wakeEpoch);
+    d.bedMin   = localMinutes(hdr.sleepStart ? hdr.sleepStart : hdr.sessionStart);
+    d.wakeMin  = localMinutes(hdr.sleepStart ? hdr.sleepEnd : hdr.sessionEnd);
     d.totalMin = hdr.totalMin;
     d.awakeMin = hdr.awakeMin;
     d.lightMin = hdr.lightMin;
@@ -1046,8 +1074,20 @@ void Service::sendTimeline()
 
     using Tl = CustomMessage::SleepTimelineData;
 
+    // The sleep period only; unworn epochs inside it are skipped.
     Sleep::SessionHeader hdr;
-    if (mHasSummary && loadLastHeader(hdr) && hdr.epochCount > 0) {
+    uint16_t first = 0, count = 0;
+    if (mHasSummary && loadLastHeader(hdr) && hdr.sleepStart >= hdr.sessionStart
+            && hdr.sleepEnd > hdr.sleepStart) {
+        first = static_cast<uint16_t>((hdr.sleepStart - hdr.sessionStart) / Sleep::Config::kEpochSec);
+        count = static_cast<uint16_t>((hdr.sleepEnd - hdr.sleepStart) / Sleep::Config::kEpochSec);
+        if (first >= hdr.epochCount) {
+            count = 0;
+        } else if (count > hdr.epochCount - first) {
+            count = hdr.epochCount - first;
+        }
+    }
+    if (count > 0) {
         // Bucket epochs into screen columns: column c covers epochs
         // [c*N/C, (c+1)*N/C); majority stage wins, ties go lighter
         // (conservative: a mixed slice reads as the lighter stage).
@@ -1056,10 +1096,10 @@ void Service::sendTimeline()
         auto file = mKernel.fs.file(Sleep::kLastFile);
         uint16_t done = 0;
         if (file && file->open(false)) {
-            file->seek(sizeof(Sleep::SessionHeader));
+            file->seek(hdr.headerSize + first * sizeof(Sleep::EpochRecord));
             Sleep::EpochRecord recs[64];
-            while (done < hdr.epochCount) {
-                uint16_t want = hdr.epochCount - done;
+            while (done < count) {
+                uint16_t want = count - done;
                 if (want > 64) {
                     want = 64;
                 }
@@ -1071,9 +1111,9 @@ void Service::sendTimeline()
                 }
                 for (uint16_t i = 0; i < want; ++i) {
                     uint32_t col = static_cast<uint32_t>(done + i)
-                                   * Tl::kMaxColumns / hdr.epochCount;
+                                   * Tl::kMaxColumns / count;
                     uint8_t st = static_cast<uint8_t>(recs[i].stage());
-                    if (st <= 2 && mColCounts[col][st] < 255) {
+                    if (!recs[i].unworn() && st <= 2 && mColCounts[col][st] < 255) {
                         ++mColCounts[col][st];
                     }
                 }
@@ -1082,11 +1122,11 @@ void Service::sendTimeline()
             file->close();
         }
 
-        if (done == hdr.epochCount) {
+        if (done == count) {
             for (uint8_t ch = 0; ch < Tl::kChunks; ++ch) {
                 CustomMessage::SleepTimelineData d{};
                 d.dateKey = hdr.dateKey;
-                d.epochCount = hdr.epochCount;
+                d.epochCount = count;
                 d.chunk = ch;
                 d.chunkCount = Tl::kChunks;
                 for (uint8_t c = 0; c < Tl::kColumnsPerChunk; ++c) {
@@ -1111,29 +1151,131 @@ void Service::sendTimeline()
 
 bool Service::loadLastHeader(Sleep::SessionHeader& hdr)
 {
-    auto file = mKernel.fs.file(Sleep::kLastFile);
+    return readHeader(mKernel, Sleep::kLastFile, hdr);
+}
+
+bool Service::readHeader(SDK::Kernel& kernel, const char* path, Sleep::SessionHeader& hdr)
+{
+    auto file = kernel.fs.file(path);
     if (!file || !file->open(false)) {
         return false;
     }
+    char raw[sizeof(Sleep::SessionHeader)] = {};
     size_t br = 0;
-    bool ok = file->read(reinterpret_cast<char*>(&hdr), sizeof(hdr), br)
-              && br == sizeof(hdr)
-              && memcmp(hdr.magic, "SLP1", 4) == 0;
+    file->read(raw, sizeof(raw), br);
     file->close();
-    return ok;
+
+    if (br == sizeof(Sleep::SessionHeader) && memcmp(raw, "SLP2", 4) == 0) {
+        memcpy(&hdr, raw, sizeof(hdr));
+        return hdr.headerSize >= sizeof(Sleep::SessionHeader);
+    }
+    if (br >= sizeof(Sleep::SessionHeaderV1) && memcmp(raw, "SLP1", 4) == 0) {
+        // Pre-0.10.0 night: the session is the sleep period.
+        Sleep::SessionHeaderV1 v1;
+        memcpy(&v1, raw, sizeof(v1));
+        hdr = Sleep::SessionHeader{};
+        memcpy(hdr.magic, "SLP1", 4);
+        hdr.dateKey      = v1.dateKey;
+        hdr.sessionStart = v1.bedEpoch;
+        hdr.sessionEnd   = v1.wakeEpoch;
+        hdr.sleepStart   = v1.wakeEpoch ? v1.bedEpoch : 0;
+        hdr.sleepEnd     = v1.wakeEpoch;
+        hdr.epochCount   = v1.epochCount;
+        hdr.totalMin     = v1.totalMin;
+        hdr.awakeMin     = v1.awakeMin;
+        hdr.lightMin     = v1.lightMin;
+        hdr.deepMin      = v1.deepMin;
+        hdr.wornMin      = v1.totalMin;
+        hdr.hrMin        = v1.hrMin;
+        hdr.hrAvg        = v1.hrAvg;
+        hdr.hrMax        = v1.hrMax;
+        hdr.hrCoverage   = v1.hrCoverage;
+        hdr.flags        = v1.flags;
+        hdr.headerSize   = sizeof(Sleep::SessionHeaderV1);
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------- record window
+
+void Service::loadSettings()
+{
+    uint16_t start = Sleep::Config::kWindowStartDefaultMin;
+    uint16_t end = Sleep::Config::kWindowEndDefaultMin;
+
+    auto file = mKernel.fs.file(Sleep::kSettingsFile);
+    if (file && file->open(false)) {
+        char buf[256];
+        size_t br = 0;
+        file->read(buf, sizeof(buf) - 1, br);
+        file->close();
+        buf[br] = '\0';
+        SDK::JsonStreamReader reader(buf, br);
+        int32_t s = -1, e = -1;
+        if (br > 0 && reader.validate()
+                && reader.get("windowStartMin", s) && reader.get("windowEndMin", e)
+                && s >= 0 && s < 1440 && e >= 0 && e < 1440) {
+            uint16_t len = static_cast<uint16_t>((e - s + 1440) % 1440);
+            if (len >= Sleep::Config::kWindowMinLenMin && len <= Sleep::Config::kWindowMaxLenMin) {
+                start = static_cast<uint16_t>(s);
+                end = static_cast<uint16_t>(e);
+            }
+        }
+    }
+
+    if (start != mWindowStartMin || end != mWindowEndMin) {
+        LOG_INFO("recording window %02u:%02u-%02u:%02u\n",
+                 start / 60, start % 60, end / 60, end % 60);
+        mWindowStartMin = start;
+        mWindowEndMin = end;
+    }
+}
+
+bool Service::windowAt(std::time_t t, std::time_t& start, uint32_t& key) const
+{
+    std::tm tm {};
+    localtime_r(&t, &tm);
+    uint16_t tod = static_cast<uint16_t>(tm.tm_hour * 60 + tm.tm_min);
+    uint16_t len = static_cast<uint16_t>((mWindowEndMin - mWindowStartMin + 1440) % 1440);
+    uint16_t since = static_cast<uint16_t>((tod - mWindowStartMin + 1440) % 1440);
+    if (since >= len) {
+        return false;
+    }
+    start = t - static_cast<std::time_t>(since) * 60 - tm.tm_sec;
+    key = localDateKey(start);
+    return true;
+}
+
+std::time_t Service::closeTimeFor(std::time_t t) const
+{
+    uint16_t len = static_cast<uint16_t>((mWindowEndMin - mWindowStartMin + 1440) % 1440);
+    std::time_t start = 0;
+    uint32_t key = 0;
+    if (!windowAt(t, start, key)) {
+        // Outside the window (a manual start): the next window's end.
+        std::tm tm {};
+        localtime_r(&t, &tm);
+        uint16_t tod = static_cast<uint16_t>(tm.tm_hour * 60 + tm.tm_min);
+        uint16_t until = static_cast<uint16_t>((mWindowStartMin - tod + 1440) % 1440);
+        start = t - tm.tm_sec + static_cast<std::time_t>(until) * 60;
+    }
+    return start + static_cast<std::time_t>(len) * 60;
+}
+
+bool Service::windowRecorded(uint32_t key, std::time_t windowStart)
+{
+    // A kept night at this date that reached into the window. (A daytime
+    // nap filed under the same date doesn't count — the window's night
+    // replaces it.)
+    char archive[24];
+    snprintf(archive, sizeof(archive), "slp_%08lu.bin", static_cast<unsigned long>(key));
+    Sleep::SessionHeader hdr{};
+    return readHeader(mKernel, archive, hdr)
+        && static_cast<std::time_t>(hdr.sessionEnd) > windowStart;
 }
 
 // ------------------------------------------------------------------- time
-
-void Service::localTime(std::tm& out)
-{
-    std::time_t utc = time(nullptr);
-#if defined(_WIN32) || defined(_WIN64)
-    localtime_s(&out, &utc);
-#else
-    localtime_r(&utc, &out);
-#endif
-}
 
 uint16_t Service::localMinutes(std::time_t t)
 {

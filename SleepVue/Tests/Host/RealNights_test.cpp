@@ -1,18 +1,22 @@
 // Real recorded nights (nights/, gitignored — these tests skip on a
 // checkout without them).
 //
-//  * Recovery: every slp_*.bin, reduced to the placeholder header the
-//    watch writes at session start, must close out exactly as the spec
-//    says — same records, header totals recomputed independently here.
-//  * Replay gate: for every night recorded by a build with the HR
-//    cleaning (v0.9.0+, quality byte set), the raw 1 Hz probe trail
-//    (prb_*.csv) replayed through the service must reproduce the .bin
-//    the watch wrote, byte for byte. This is hr_filter_study.py
+//  * Recovery: every SLP1 slp_*.bin (pre-0.10.0: session == sleep
+//    period), reduced to the placeholder header the watch writes at
+//    session start, must close out as an SLP2 night exactly as the spec
+//    says — records outside the period untouched, header totals
+//    recomputed independently here over the period. Set
+//    SLEEPVUE_SLP2_DUMP=<dir> to keep the converted nights.
+//  * Replay gate: for every SLP2 night (v0.10.0+) with a probe trail, the
+//    raw 1 Hz HR, motion and worn-state trail (prb_*.csv) replayed
+//    through the service must reproduce the .bin the watch wrote, byte
+//    for byte past the date and flags. This is hr_filter_study.py
 //    --compare run against the firmware code itself.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -53,78 +57,84 @@ std::vector<fs::path> nightFiles()
     return out;
 }
 
-// Header totals from the records, straight from the spec in SleepTypes.hpp
-// and ARCHITECTURE.md §6 (sorted-vector percentiles, not the histogram
-// walk the firmware uses).
-struct Expected {
-    bool kept = false;
-    SessionHeader hdr{};
-};
-
-Expected expectFrom(const NightView& v)
+// Period totals from the records, straight from the spec in
+// SleepTypes.hpp (sorted-vector percentiles, not the histogram walk the
+// firmware uses).
+void expectPeriodTotals(const NightView& v)
 {
-    Expected x;
-    uint16_t n = static_cast<uint16_t>(v.epochs.size());
-    uint16_t a = 0, l = 0, d = 0, still = 0, stillMax = 0;
+    uint32_t first = v.hdr.sleepStart ? (v.hdr.sleepStart - v.hdr.sessionStart) / kEpochSec : 0;
+    uint32_t end = v.hdr.sleepStart ? (v.hdr.sleepEnd - v.hdr.sessionStart) / kEpochSec : 0;
+    unsigned worn = 0, n = 0, a = 0, l = 0, d = 0;
     std::vector<uint8_t> hrs;
-    for (const auto& e : v.epochs) {
+    for (size_t i = 0; i < v.epochs.size(); ++i) {
+        const EpochRecord& e = v.epochs[i];
+        worn += e.unworn() ? 0 : 1;
+        if (i < first || i >= end || e.unworn()) {
+            continue;
+        }
+        ++n;
         switch (e.stage()) {
             case Stage::AWAKE: ++a; break;
             case Stage::LIGHT: ++l; break;
             case Stage::DEEP:  ++d; break;
         }
-        still = e.movement() == 0 ? still + 1 : 0;
-        stillMax = std::max(stillMax, still);
         if (e.hrBpm() > 0) {
             hrs.push_back(e.hrBpm());
         }
     }
     std::sort(hrs.begin(), hrs.end());
-    SessionHeader& h = x.hdr;
-    h = v.hdr;
-    h.epochCount = n;
-    h.wakeEpoch = h.bedEpoch + n * kEpochSec;
-    h.totalMin = n * kEpochSec / 60;
-    h.awakeMin = a * kEpochSec / 60;
-    h.lightMin = l * kEpochSec / 60;
-    h.deepMin = d * kEpochSec / 60;
-    if (!hrs.empty()) {
-        size_t k = hrs.size();
-        unsigned sum = 0;
-        for (uint8_t b : hrs) sum += b;
-        h.hrMin = hrs[(5 * (k - 1)) / 100];
-        h.hrMax = hrs[(95 * (k - 1)) / 100];
-        h.hrAvg = static_cast<uint8_t>(sum / k);
-    } else {
-        h.hrMin = h.hrMax = h.hrAvg = 0;
+    EXPECT_EQ(v.hdr.wornMin, worn * kEpochSec / 60);
+    EXPECT_EQ(v.hdr.totalMin, n * kEpochSec / 60);
+    EXPECT_EQ(v.hdr.awakeMin, a * kEpochSec / 60);
+    EXPECT_EQ(v.hdr.lightMin, l * kEpochSec / 60);
+    EXPECT_EQ(v.hdr.deepMin, d * kEpochSec / 60);
+    if (hrs.empty()) {
+        EXPECT_EQ(v.hdr.hrAvg, 0);
+        return;
     }
-    h.hrCoverage = n ? static_cast<uint8_t>(hrs.size() * 100 / n) : 0;
-    h.flags = Flags::kInterrupted;
-    x.kept = n > 0 && h.totalMin >= kMinSaveMin && stillMax < kMaxStillEpochs;
-    return x;
+    size_t k = hrs.size();
+    unsigned sum = 0;
+    for (uint8_t b : hrs) sum += b;
+    EXPECT_EQ(v.hdr.hrMin, hrs[(5 * (k - 1)) / 100]);
+    EXPECT_EQ(v.hdr.hrMax, hrs[(95 * (k - 1)) / 100]);
+    EXPECT_EQ(v.hdr.hrAvg, sum / k);
+    EXPECT_EQ(v.hdr.hrCoverage, n ? hrs.size() * 100 / n : 0);
 }
 
-bool hasQualityBytes(const NightView& v)
+// Motion-free runs of kMaxStillEpochs or more, as the close marks them.
+std::vector<EpochRecord> withStillAsUnworn(std::vector<EpochRecord> recs)
 {
-    return std::any_of(v.epochs.begin(), v.epochs.end(),
-                       [](const EpochRecord& e) { return e.hrSamples() > 0; });
+    size_t run = 0;
+    for (size_t i = 0; i <= recs.size(); ++i) {
+        if (i < recs.size() && recs[i].movement() == 0) {
+            ++run;
+            continue;
+        }
+        if (run >= kMaxStillEpochs) {
+            for (size_t k = i - run; k < i; ++k) {
+                recs[k].bits = EpochRecord::packUnworn();
+            }
+        }
+        run = 0;
+    }
+    return recs;
 }
 
 std::string asPlaceholder(const std::string& night)
 {
-    SessionHeader rec{};
+    SessionHeaderV1 rec{};
     std::memcpy(&rec, night.data(), sizeof(rec));
-    SessionHeader ph{};
+    SessionHeaderV1 ph{};
     std::memcpy(ph.magic, rec.magic, 4);
     ph.dateKey = rec.dateKey;
     ph.bedEpoch = rec.bedEpoch;
     return std::string(reinterpret_cast<const char*>(&ph), sizeof(ph))
-         + night.substr(sizeof(SessionHeader));
+         + night.substr(sizeof(SessionHeaderV1));
 }
 
 struct ProbeSample {
     uint32_t t;
-    uint8_t bpm;
+    uint8_t bpm;    // 0: a worn-state line, trust carries worn 0/1
     uint8_t trust;
 };
 
@@ -150,6 +160,9 @@ bool loadProbe(const fs::path& p, uint32_t& start, std::vector<ProbeSample>& out
             out.push_back({static_cast<uint32_t>(t),
                            static_cast<uint8_t>((a + 5) / 10),
                            static_cast<uint8_t>(b)});
+        } else if (line[0] == 'T' && start != 0
+                   && std::sscanf(line.c_str() + 2, "%lu,%u", &t, &a) == 2) {
+            out.push_back({static_cast<uint32_t>(t), 0, static_cast<uint8_t>(a)});
         }
     }
     return start != 0;
@@ -157,52 +170,67 @@ bool loadProbe(const fs::path& p, uint32_t& start, std::vector<ProbeSample>& out
 
 } // namespace
 
-TEST(RealNights, RecoveryReproducesEveryRecordedNight)
+TEST(RealNights, RecoveryClosesEveryRecordedNightOutAsSlp2)
 {
     auto nights = nightFiles();
     if (nights.empty()) {
         GTEST_SKIP() << "no recorded nights in " << SLEEPVUE_NIGHTS_DIR;
     }
 
+    int checked = 0;
     for (const auto& path : nights) {
         SCOPED_TRACE(path.filename().string());
         std::string recorded = slurp(path);
         NightView rv(recorded);
         ASSERT_TRUE(rv.ok);
-        Expected x = expectFrom(rv);
+        if (!rv.slp1) {
+            continue;  // SLP2 nights are covered by the replay gate
+        }
+        ++checked;
+        std::vector<EpochRecord> marked = withStillAsUnworn(rv.epochs);
+        unsigned worn = 0;
+        for (const auto& e : marked) worn += e.unworn() ? 0 : 1;
+        bool kept = worn * kEpochSec / 60 >= kMinWornMin;
 
         ServiceHarness h;
         h.k.fileSystem.seedFile(kCurrentFile, asPlaceholder(recorded));
-        h.peer.recover();
+        EXPECT_FALSE(h.peer.recover());
         EXPECT_FALSE(h.exists(kCurrentFile));
 
-        std::string out = dateFile(rv.hdr.dateKey);
-        ASSERT_EQ(h.exists(out), x.kept);
-        if (!x.kept) {
+        std::string out = dateFile(rv.v1.dateKey);
+        ASSERT_EQ(h.exists(out), kept);
+        if (!kept) {
             continue;
+        }
+        if (const char* dump = std::getenv("SLEEPVUE_SLP2_DUMP")) {
+            // The night as v0.10.0 closes it, for plot_night.py & co.
+            std::ofstream(fs::path(dump) / out, std::ios::binary) << h.read(out);
         }
         NightView v(h.read(out));
         ASSERT_TRUE(v.ok);
-        EXPECT_EQ(h.read(out).substr(sizeof(SessionHeader)),
-                  recorded.substr(sizeof(SessionHeader)));
-        EXPECT_EQ(std::memcmp(&v.hdr, &x.hdr, sizeof(SessionHeader)), 0)
-            << "epochs " << v.hdr.epochCount << "/" << x.hdr.epochCount
-            << " min " << v.hdr.totalMin << "/" << x.hdr.totalMin
-            << " hr " << int(v.hdr.hrMin) << "-" << int(v.hdr.hrMax)
-            << " vs " << int(x.hdr.hrMin) << "-" << int(x.hdr.hrMax);
+        ASSERT_FALSE(v.slp1);
+        EXPECT_EQ(v.hdr.dateKey, rv.v1.dateKey);
+        EXPECT_EQ(v.hdr.sessionStart, rv.v1.bedEpoch);
+        EXPECT_EQ(v.hdr.sessionEnd, rv.v1.wakeEpoch);
+        EXPECT_EQ(v.hdr.epochCount, rv.v1.epochCount);
+        EXPECT_EQ(v.hdr.flags, Flags::kInterrupted);
+        ASSERT_EQ(v.epochs.size(), marked.size());
 
-        // Fields whose definition never changed must also match what the
-        // watch wrote; the HR range and coverage only from v0.9.0 on.
-        EXPECT_EQ(v.hdr.epochCount, rv.hdr.epochCount);
-        EXPECT_EQ(v.hdr.wakeEpoch, rv.hdr.wakeEpoch);
-        EXPECT_EQ(v.hdr.totalMin, rv.hdr.totalMin);
-        EXPECT_EQ(v.hdr.deepMin, rv.hdr.deepMin);
-        EXPECT_EQ(v.hdr.hrAvg, rv.hdr.hrAvg);
-        if (rv.hdr.hrCoverage != 0) {
-            EXPECT_EQ(v.hdr.hrMin, rv.hdr.hrMin);
-            EXPECT_EQ(v.hdr.hrMax, rv.hdr.hrMax);
-            EXPECT_EQ(v.hdr.hrCoverage, rv.hdr.hrCoverage);
+        // Inside the period only the stage bits may change (restaged from
+        // sleep onset); outside it the records stay as recorded.
+        ASSERT_NE(v.hdr.sleepStart, 0u);
+        uint32_t first = (v.hdr.sleepStart - v.hdr.sessionStart) / kEpochSec;
+        uint32_t end = (v.hdr.sleepEnd - v.hdr.sessionStart) / kEpochSec;
+        ASSERT_LT(first, end);
+        ASSERT_LE(end, v.epochs.size());
+        for (size_t i = 0; i < v.epochs.size(); ++i) {
+            uint32_t mask = (i >= first && i < end) ? ~EpochRecord::kStageMask : ~0u;
+            ASSERT_EQ(v.epochs[i].bits & mask, marked[i].bits & mask) << "epoch " << i;
         }
+        expectPeriodTotals(v);
+    }
+    if (checked == 0) {
+        GTEST_SKIP() << "no SLP1 nights in " << SLEEPVUE_NIGHTS_DIR;
     }
 }
 
@@ -223,11 +251,13 @@ TEST(RealNights, ProbeReplayMatchesTheWatchByteForByte)
         std::string recorded = slurp(path);
         NightView rv(recorded);
         ASSERT_TRUE(rv.ok);
-        bool gate = hasQualityBytes(rv);
+        // SLP2 nights replay in full; a resumed night has a hole the
+        // trail can't fill. SLP1 nights only dump (for the Python tool).
+        bool gate = !rv.slp1 && !(rv.hdr.flags & Flags::kInterrupted);
         if (!gate && dumpDir == nullptr) {
-            continue;  // pre-0.9.0 night: no per-epoch HR trail to match
+            continue;
         }
-        ASSERT_EQ(start, rv.hdr.bedEpoch);
+        ASSERT_EQ(start, rv.slp1 ? rv.v1.bedEpoch : rv.hdr.sessionStart);
 
         ServiceHarness h(start);
         const uint32_t base = h.k.system.nowMs;
@@ -240,13 +270,14 @@ TEST(RealNights, ProbeReplayMatchesTheWatchByteForByte)
         for (size_t i = 0; i < rv.epochs.size(); ++i) {
             uint32_t end = start + static_cast<uint32_t>((i + 1) * kEpochSec);
             for (; s < samples.size() && samples[s].t < end; ++s) {
-                if (samples[s].bpm == 0) {
-                    continue;  // the watch skips these before logging; belt and braces
-                }
                 setClock(samples[s].t);
-                h.peer.hr(samples[s].bpm, samples[s].trust);
+                if (samples[s].bpm == 0) {
+                    h.peer.setWorn(samples[s].trust != 0);
+                } else {
+                    h.peer.hr(samples[s].bpm, samples[s].trust);
+                }
             }
-            h.peer.motion(rv.epochs[i].movement());
+            h.peer.motion(rv.epochs[i].unworn() ? 0 : rv.epochs[i].movement());
             setClock(end);
             h.peer.closeEpoch();
         }
@@ -283,10 +314,13 @@ TEST(RealNights, ProbeReplayMatchesTheWatchByteForByte)
             }
         }
         EXPECT_EQ(mismatches, 0u);
-        EXPECT_EQ(std::memcmp(out.data(), recorded.data(), sizeof(SessionHeader)), 0);
+        // Past magic and date key (which window the replay falls in
+        // depends on the settings at the time), up to the flags.
+        EXPECT_EQ(std::memcmp(out.data() + 8, recorded.data() + 8,
+                              offsetof(SessionHeader, flags) - 8), 0);
     }
 
     if (gated == 0) {
-        GTEST_SKIP() << "no v0.9.0+ night with a probe trail in " << SLEEPVUE_NIGHTS_DIR;
+        GTEST_SKIP() << "no SLP2 night with a probe trail in " << SLEEPVUE_NIGHTS_DIR;
     }
 }

@@ -20,20 +20,25 @@ is found at `una-sdk/` or `$UNA_SDK` (needs SDK 1.5+ for the host support).
 |---|---|
 | `HrFilter_test.cpp` | HR cleaning gates: trust, range, spike hold/confirm, stale re-arm, chain across epochs |
 | `Epoch_test.cpp` | Epoch HR upper median, quality byte, AWAKE/LIGHT/DEEP rules, baseline window and freeze, flush cadence |
-| `Session_test.cpp` | Placeholder header, close → archive/last/index/FIT, discard rules, index ring, auto-start, auto-wake, unworn and battery aborts |
-| `Recovery_test.cpp` | Boot recovery of `slp_cur.bin`: flagging, torn records, short and empty files |
+| `Session_test.cpp` | Placeholder header, close → archive/last/index/FIT of the sleep period, worn-time discard, stillness as unworn, index ring; the recording window: opening, settings file, closing awake, overrun to wake, the 2 h cap, manual stop, reboot with the night archived, unworn epochs, battery abort |
+| `SleepPeriod_test.cpp` | The close-time pass: detection (evening, night waking, dozes, watch off), restaging equal to live staging and anchored at onset, period totals, and detection against `tools/sleep_period_study.py` on the recorded nights |
+| `Recovery_test.cpp` | Boot recovery of `slp_cur.bin`: resume inside the window, close-out after it, pre-0.10.0 SLP1 files, torn records, short and empty files |
 | `RealNights_test.cpp` | Recorded nights in `nights/` (gitignored; skipped without them) — see below |
 
 `RealNights_test.cpp` runs two checks:
 
-- **Recovery:** every `nights/slp_*.bin`, cut back to the placeholder header
-  written at session start, must close out to the same records. Its header
-  is checked against totals recomputed independently in the test. A night
-  the discard rules reject (the 2026-09-05 bedside-table capture) must be
-  dropped.
-- **Replay gate:** for each night recorded by v0.9.0+ (quality byte set)
-  that has a `prb_*.csv`, the raw 1 Hz trail replayed through the service
-  must reproduce the watch's `.bin` byte for byte. This is
+- **Recovery:** every SLP1 `nights/slp_*.bin` (pre-0.10.0), cut back to the
+  placeholder header written at session start, must close out as an SLP2
+  night: records outside the sleep period untouched (2 h still stretches
+  marked unworn), inside it only the stage bits may change, and the header
+  matches totals recomputed independently in the test. A night worn under
+  3 h (the 2026-09-05 bedside-table capture) must be dropped. Set
+  `SLEEPVUE_SLP2_DUMP=<dir>` to keep the converted nights (e.g. for
+  `plot_night.py`).
+- **Replay gate:** for each SLP2 night (v0.10.0+, not resumed after an
+  interruption) that has a `prb_*.csv`, the raw 1 Hz HR, motion and worn
+  trail replayed through the service must reproduce the watch's `.bin`
+  byte for byte, past the date key and flags. This is
   `tools/hr_filter_study.py --compare`, run against the firmware code
   itself. It skips until such a night has been pulled. Set
   `SLEEPVUE_REPLAY_DUMP=<dir>` to write each replayed night as CSV, for

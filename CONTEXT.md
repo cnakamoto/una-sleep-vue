@@ -31,18 +31,43 @@ never bridge. The share of non-gap epochs is the session's HR coverage.
 _Avoid_: missing epoch, dropped epoch (an epoch with drops may still have
 a heart rate)
 
+**Unworn epoch**:
+An epoch during which the watch was off the wrist. It is kept in the session
+as a placeholder so the timeline stays continuous, carries no stage that
+counts toward any total, and never ends the recording on its own.
+_Avoid_: gap epoch (that's a worn epoch without heart rate), off epoch
+
 **Night HR range**:
-The P5–P95 span of the epoch-level heart rate over a session — the "HR
+The P5–P95 span of the epoch-level heart rate over the sleep period — the "HR
 52–88" shown on the watch and phone. Deliberately not the extremes: on a
 wrist sensor the single lowest and highest readings are almost always
 artifacts, so the range is trimmed. Zero means no valid HR all session.
 _Avoid_: min/max HR, lowest/highest HR, resting HR (a different, unshipped
 concept)
 
+**Recording window**:
+The daily span of clock time the user expects to be in bed, e.g. 21:00–09:00,
+set on the phone. The watch records the whole window every night, asleep or
+not, and runs on past its end (for a bounded time) while the user is still
+asleep. A manual start or stop on the watch overrides it for that night.
+_Avoid_: bedtime window, arming window, schedule
+
 **Session**:
-One night's recording, from sleep onset to wake. The app models at most one
-real session per date; short or motionless captures are discarded at close.
+One night's recording: every epoch of the recording window (or of a manual
+recording), staged, whether or not the user was asleep. Dated by the day
+the window (or manual recording) started, so a 00:30 bedtime still belongs
+to the evening before. The app models at most one real session per date;
+one worn too little to be a night is discarded. Contains at most one sleep
+period — none when no sleep was detected and the user has not set one.
 _Avoid_: night file (that's the storage form), recording
+
+**Sleep period**:
+The span of a session the user was actually asleep, from sleep onset to
+wake. The watch detects it; the user may adjust it on the phone afterwards,
+and the adjusted period wins wherever both exist. Totals, stage minutes,
+the night HR range and anything exported count only the sleep period; the
+rest of the session is kept but shown as outside sleep.
+_Avoid_: session (that's the whole recording), time in bed
 
 **Latest night**:
 The synced session with the most recent date — the one spotlighted at the

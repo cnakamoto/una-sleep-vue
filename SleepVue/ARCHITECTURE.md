@@ -11,8 +11,10 @@ Track one sleep session per night, store it on-watch, show analytics:
 - Nightly session: bedtime, wake time, total sleep, per-epoch sleep stages
   (AWAKE / LIGHT / DEEP), HR stats, movement counts.
 - Last-night summary screen + 7-night history.
-- Manual session start/stop (user taps "Start sleep" at bedtime).
-  Automatic detection is a later increment (see §9).
+- Recording window (v0.10.0, ADR-0007): the watch records a user-set
+  span every night (default 21:00–09:00, set on the phone) and marks the
+  sleep period inside it at close; the phone can correct the period.
+  Manual start/stop on the watch overrides the window for that night.
 
 Out of scope for v1: REM staging (design decided in §9, gated on the
 HEART_BEAT probe), sleep score, alarms/smart-wake, phone sync.
@@ -35,26 +37,42 @@ STOP). Sleep data collection must run **all night with the GUI stopped**.
 
 ```
             (boot / app start)
-                  │
-              ┌───▼───┐  start cmd   ┌───────────┐
-              │ IDLE  │─────────────▶│ TRACKING  │
-              └───▲───┘  (GUI tap)   │ (night)   │
-                  │                  └─────┬─────┘
-                  │   session closed       │ wake detected / stop cmd
-                  │◀─────────────────────┘
-                  │                  ┌─────▼─────┐
-                  └──────────────────│  SUMMARY  │ (persist, then IDLE)
-                     summary saved   └───────────┘
+                  │  slp_cur.bin from a still-open window → resume
+              ┌───▼───┐ window opens / R1  ┌───────────┐
+              │ IDLE  │───────────────────▶│ TRACKING  │
+              └───▲───┘                    │ (window)  │
+                  │                        └─────┬─────┘
+                  │   window end (awake) · wake  │
+                  │   in the 2 h overrun · cap · │
+                  │   R1 stop · battery          │
+                  │                        ┌─────▼─────┐
+                  └────────────────────────│   CLOSE   │ sleep-period pass,
+                       night archived      └───────────┘ SLP2, archive
 ```
 
-- **IDLE** — daytime. No sensor subscriptions (except maybe hourly RHR).
-  Responds to GUI requests for last-night/history data.
-- **TRACKING** — night session. Owns all sensor subscriptions, aggregates
-  epochs, flushes to flash periodically (crash-safe: lose ≤ N minutes).
-  Aborts to IDLE on: unworn (TOUCH_DETECT), battery critical, stop command.
-- **SUMMARY** — transient: close file, compute session stats, back to IDLE.
-  The summary is computed from stored epochs, so the GUI can re-request it
-  any time — the GUI is stateless rendering.
+- **IDLE** — daytime. Motion + touch only. Every epoch it re-reads
+  `settings.json` (the phone writes it over FTS; missing or invalid →
+  21:00–09:00, length 4–16 h) and starts TRACKING when the window is
+  open — unless that window's night is already archived (a kept night
+  whose session reached into the window) or was stopped by hand. A
+  setting change never touches a running night.
+- **TRACKING** — the recording window. Owns all sensor subscriptions,
+  aggregates epochs, flushes every 10 min. Unworn time (TOUCH_DETECT)
+  is recorded as *unworn epochs*, never an abort. At the window's end it
+  closes unless the live wake rule says the user is still asleep; then it
+  records on until the wake rule fires (flag `kAutoWake`) or for at most
+  2 h (`kOverrunCap`). R1 stops it (`kManual`); so does critical battery.
+  A manual start outside the window ends with the next window's end.
+- **CLOSE** — `finalizeSessionFile()` reads the whole session into RAM
+  (≤ 2400 epochs, ~10 KB) and runs the sleep-period pass (SleepPeriod.cpp,
+  reference `tools/sleep_period_study.py`): 2 h motion-free stretches →
+  unworn; detect the one sleep period (onset rule 22/24 quiet, backdated
+  ≤ 30 min; wake rule 16/20 active; segments < 60 min ignored, the period
+  runs from the first to the last kept one); restage it with the live
+  rules anchored at sleep onset; sum it up. Worn < 3 h → discarded.
+- **Interruption** — COMMAND_APP_STOP (power-off, USB) flushes and leaves
+  slp_cur.bin; the next boot resumes it if its window is still open
+  (downtime padded with unworn epochs, `kInterrupted`), else closes it out.
 
 ## 4. Sensor plan (from SDK SensorTypes)
 
@@ -63,7 +81,7 @@ STOP). Sleep data collection must run **all night with the GUI stopped**.
 | HEART_RATE | 0x41 | ~0.1 Hz (every 10 s) | Stage classification, HR curve, resting HR |
 | MOTION_DETECT | 0xB0 | event-driven | Movement epochs; wake/abort heuristics |
 | ACCELEROMETER | 0x10 | burst 1 Hz, duty-cycled | Movement magnitude when MOTION too coarse |
-| TOUCH_DETECT | 0x140 | event-driven | Watch taken off → pause/abort session |
+| TOUCH_DETECT | 0x140 | event-driven | Watch off the wrist → unworn epochs |
 | BATTERY_LEVEL | 0x120 | every 5 min | Abort + warn if critically low |
 | SPO2 | 0xF1 | spot-check every 30 min (opt-in) | Oxygen events; **power-hungry, off by default** |
 | AMBIENT_TEMPERATURE | 0x70 | hourly (free-ish) | Nice-to-have context on the summary |
@@ -115,9 +133,15 @@ One file per night + a small index. Binary, fixed-layout, versioned:
     night_YYYYMMDD.bin   # header + packed epoch records
 ```
 
-- **Session header** (fixed size): magic, format version, date, bed/wake
-  epoch, totals (duration, stage minutes, HR range/avg, movement count,
-  spo2 min/avg), flags (spo2 enabled, aborted), HR coverage.
+- **Session header** — SLP2 since v0.10.0 (ADR-0007), 48 bytes:
+  dateKey (the window's start date), session start/end, detected sleep
+  start/end (0 = no sleep detected), epochCount, the period's minutes
+  (total, awake, light, deep, rem — 0 until REM), the session's wornMin,
+  the period's HR P5/avg/P95 and coverage, flags, headerSize,
+  trailerOffset (reserved for REM features). Every stat but wornMin
+  counts only the period's worn epochs. SLP1 (32 bytes, pre-0.10.0:
+  session == period) is still read for the last-night screen, boot
+  recovery and the tools; layout in SleepTypes.hpp.
   - *Night HR range* (v0.9.0, ADR-0005): `hrMin`/`hrMax` are the P5/P95
     of the valid epoch HRs (rank rule `sorted[(p*(n-1))/100]`), never the
     raw extremes; `hrCoverage` = % of epochs with valid HR (0 in older
@@ -128,43 +152,55 @@ One file per night + a small index. Binary, fixed-layout, versioned:
   spo2:8 (%, 0=none) | quality:8 → 960 epochs ≈ 4 KB/night. 14 nights ≈
   60 KB total — trivial for flash. Quality (v0.9.0) = hrSamples:6
   (accepted 1 Hz samples, cap 63) | hrDropped:1 (≥ 1 sample rejected) |
-  reserved:1 — the lightweight rejection trail; the full per-sample
-  reasons are reconstructible from the probe log.
+  unworn:1 (SLP2: off the wrist — stage LIGHT, hr 0, movement 0, counted
+  toward nothing) — the lightweight rejection trail; the full per-sample
+  reasons are reconstructible from the probe log, which since v0.10.0
+  also logs worn-state changes (`T,<t>,<0|1>`). A 12 h window is 1440
+  epochs ≈ 6 KB/night.
 - Flush every 10 min during TRACKING + on close (seek+rewrite header last).
-- FIFO cleanup at 14 nights. JSON (like AnalogFace's fix cache) only for
-  user settings (bedtime window, spo2 opt-in) — never for epoch data.
+- FIFO cleanup at 14 nights; index slots carry the sleep period's
+  bed/wake and totals. JSON only for user settings — `settings.json`
+  `{"v":1,"windowStartMin":1260,"windowEndMin":540}`, written by the phone
+  — never for epoch data.
 
 ## 7. GUI screens (TouchGFX)
 
-1. **Main** — status field (IDLE/SLEEP) centered at the top; last night:
-   stage timeline as an arc band around the bottom edge (90° span,
-   45–135°, bed at the left end, wake at the right; 160 columns,
+1. **Main** — status field (IDLE/REC) centered at the top; last night:
+   the sleep period's stage timeline as an arc band around the bottom
+   edge (90° span, 45–135°, sleep start at the left end, wake at the
+   right; unworn epochs skipped; 160 columns,
    per-column stage color — DEEP indigo / LIGHT blue / AWAKE amber, same
    palette as tools/plot_night.py; span limited by the button legend
    icons at ~30°/160°) + centered text (total, per-stage minutes,
-   bed→wake times, HR min–max) kept inside the ring. Empty state:
-   "NO SLEEP YET".
+   sleep start→end, HR P5–P95, and the window "WIN 21-09" or the end
+   note) kept inside the ring. A night without a detected period: "NO
+   SLEEP DETECTED". Empty state: "NO SLEEP YET".
 2. **History** — 7-night scroll: duration bars + stage split per night.
-3. **Session** — while TRACKING: elapsed time, live HR, stop button
-   (and "Start sleep" entry point from Main).
+3. **Session** — while TRACKING: "RECORDING" elapsed time, live HR,
+   "UNTIL" the planned end, stop button (R1 START on Main is the manual
+   override).
 
 ## 8. Message protocol (Commands.hpp, following AnalogFace conventions)
 
 Service → GUI:
 - `SLEEP_SUMMARY` (0x01) — last-night header stats; sentinel values render "--".
-- `SESSION_STATE` (0x02) — IDLE/TRACKING + elapsed minutes + live HR.
+- `SESSION_STATE` (0x02) — IDLE/TRACKING + elapsed minutes + live HR +
+  the recording window + the planned end while TRACKING.
 - `HISTORY_ENTRY` (0x03) — one night per message, streamed on request.
 - `SLEEP_TIMELINE` (0x07) — last night's epochs downsampled to 160 stage
   columns (2 bits each, majority stage per column, ties go lighter),
   streamed in 4 chunks; pushed with `SLEEP_SUMMARY`, no request needed.
 
 GUI → Service:
-- `TRACKING_TOGGLE` (0x04) — start/stop a night session.
+- `TRACKING_TOGGLE` (0x04) — start/stop recording by hand (overrides
+  the window for that night).
 - `SUMMARY_REQUEST` (0x05), `HISTORY_REQUEST` (0x06).
 
 ## 9. Later increments
 
-- ~~**Auto-detect**~~ — **done (v0.4.0/v0.5.0), fully hands-free**:
+- ~~**Auto-detect**~~ — **done (v0.4.0/v0.5.0); superseded in v0.10.0 by
+  the recording window (ADR-0007)**, which keeps the onset and wake rules
+  as the close-time sleep-period detector instead of live start/stop:
   - Auto-wake (v0.4.0): ≥16 of trailing 20 epochs with motion, after
     60-min grace + ≥60 quiet epochs seen → session closes itself.
   - Auto-start (v0.5.0): in IDLE, ≥22 of trailing 24 epochs quiet,
@@ -196,21 +232,19 @@ GUI → Service:
     preferred); F1-only thresholds tuned blind hit 0–16 % REM across
     9 study nights vs the 20–25 % physiological target. The stats gate
     becomes a relative-agreement check once labels exist.
-  - Format (when implemented): SLP2/SIDX2. REM=3 fits the existing 2-bit
-    epoch stage field; remMin takes the last SessionHeader reserved byte
-    (uint8, v0.9.0 spent the other on hrCoverage) or SLP2 grows the
-    header — its magic bump frees the layout;
-    IndexSlot grows (rebuilt from night files on migration). Parsers
-    handle both magics; ParserCheck covers old + new nights. FIT
-    dev-field, GUI timeline/palette, HealthKit .asleepREM are mechanical
-    extensions.
+  - Format: SLP2 (v0.10.0, ADR-0007) already carries `remMin` (0 until
+    REM) and a `trailerOffset` for REM features; REM=3 fits the existing
+    2-bit epoch stage field and the unworn mark lives in the quality
+    byte, so REM needs no further format change. The REM pass runs on
+    the sleep period after the close-time restaging. FIT dev-field, GUI
+    timeline/palette, HealthKit .asleepREM are mechanical extensions.
   - Rollout: kRemEnabled compile-time flag, Off until label-tuned rules
     pass validation; no GUI toggle. The 0.8.1 probe build stays installed
     as the 1 Hz corpus collector (prb_*.csv per session).
 - **Sleep score**, smart alarm, FIT export of nights.
-- **24/7 model** (post-hoc segmentation instead of armed sessions):
-  onset+wake rules above are its segmentation engine; storage redesign
-  (day files) and DailyHealth platform-data investigation come first.
+- ~~**24/7 model**~~ (post-hoc segmentation instead of armed sessions):
+  rejected in ADR-0007 for the recording window, which gets the same
+  post-hoc segmentation over a user-set span without day files.
 
 ## 10. Open questions (verify early, in order)
 

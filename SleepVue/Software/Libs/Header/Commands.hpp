@@ -30,7 +30,8 @@ constexpr uint8_t TRACKING = 1;
 
 // GUI --> Service
 //
-// R1 pressed: start a night session (IDLE) or end it (TRACKING).
+// R1 pressed: start recording now (IDLE) or end the recording (TRACKING)
+// — the manual override of the recording window for that night.
 struct TrackingToggle : public SDK::MessageBase {
     TrackingToggle()
         : SDK::MessageBase(TRACKING_TOGGLE)
@@ -65,10 +66,15 @@ struct SessionStateData {
     uint16_t elapsedMin;  // while TRACKING
     uint8_t  liveHr;      // latest bpm while TRACKING, 0 = none yet
     uint8_t  hasSummary;  // a completed night is available for SLEEP_SUMMARY
+    uint16_t windowStartMin;  // recording window, local minutes since midnight
+    uint16_t windowEndMin;
+    uint16_t untilMin;    // while TRACKING: local minute the recording is due to end
 };
 
+// The sleep period's figures (ADR-0007); bed/wake are its start and end.
+// No period detected: totalMin == 0.
 struct SleepSummaryData {
-    uint32_t dateKey;     // YYYYMMDD of sleep onset
+    uint32_t dateKey;     // YYYYMMDD of the night (window start date)
     uint16_t bedMin;      // local minutes since midnight
     uint16_t wakeMin;
     uint16_t totalMin;
@@ -121,7 +127,7 @@ struct SleepSummary : public SDK::MessageBase {
 
 // One history row. dateKey/bedMin/wakeMin mirror the index slot.
 struct HistoryEntryData {
-    uint32_t dateKey;     // YYYYMMDD of sleep onset
+    uint32_t dateKey;     // YYYYMMDD of the night
     uint16_t bedMin;
     uint16_t wakeMin;
     uint16_t totalMin;
@@ -154,8 +160,9 @@ struct HistoryEntry : public SDK::MessageBase {
     {}
 };
 
-// Per-epoch stage timeline of the last completed night, downsampled to
-// kMaxColumns screen columns (x-axis = time, bed -> wake; value =
+// Per-epoch stage timeline of the last completed night's sleep period,
+// downsampled to kMaxColumns screen columns (x-axis = time, sleep start
+// -> end; unworn epochs skipped; value =
 // Sleep::Stage, 2 bits per column, LSB first). Streamed in kChunks
 // messages so each stays HistoryEntryData-sized. Sent on GUI start and
 // right after a session closes; a single message with chunkCount == 0
@@ -166,7 +173,7 @@ struct SleepTimelineData {
     static constexpr uint8_t  kChunks = kMaxColumns / kColumnsPerChunk;
 
     uint32_t dateKey;        // night the columns belong to
-    uint16_t epochCount;     // epochs downsampled from
+    uint16_t epochCount;     // period epochs downsampled from
     uint8_t  chunk;          // 0-based chunk index
     uint8_t  chunkCount;     // total chunks; 0 = no timeline available
     uint8_t  columns[kColumnsPerChunk / 4];

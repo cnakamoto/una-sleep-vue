@@ -34,10 +34,12 @@ add_executable(sleepvue-host-tests
     Session_test.cpp
     Recovery_test.cpp
     RealNights_test.cpp
+    SleepPeriod_test.cpp
 
     # Code under test, exactly as the watch builds it
     "${APP_LIBS}/Sources/Service.cpp"
     "${APP_LIBS}/Sources/SleepFitWriter.cpp"
+    "${APP_LIBS}/Sources/SleepPeriod.cpp"
 
     # SDK pieces the service links against
     "${SDK_HOST}/support/KernelTestDoubles.cpp"
@@ -45,6 +47,8 @@ add_executable(sleepvue-host-tests
     "${UNA_SDK_ROOT}/Libs/Source/SensorLayer/SensorConnection.cpp"
     "${UNA_SDK_ROOT}/Libs/Source/Fit/FitCrc.cpp"
     "${UNA_SDK_ROOT}/Libs/Source/Fit/FitWriter.cpp"
+    "${UNA_SDK_ROOT}/Libs/Source/JSON/JsonStreamReader.cpp"
+    "${UNA_SDK_ROOT}/ThirdParty/coreJSON/source/core_json.c"
 )
 
 target_include_directories(sleepvue-host-tests PRIVATE
@@ -53,6 +57,7 @@ target_include_directories(sleepvue-host-tests PRIVATE
     "${SDK_HOST}/support"
     "${SDK_HOST}"
     "${UNA_SDK_ROOT}/Libs/Header"
+    "${UNA_SDK_ROOT}/ThirdParty/coreJSON/source/include"
 )
 
 target_compile_definitions(sleepvue-host-tests PRIVATE

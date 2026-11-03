@@ -21,18 +21,21 @@ public:
     explicit ServiceTestPeer(Service& s) : s(s) {}
 
     // Inputs
-    void startTracking(uint32_t backdateSec = 0) { s.startTracking(backdateSec); }
-    void stopTracking(uint8_t flags = 0) { s.mCloseFlags = flags; s.stopTracking(); }
+    void startTracking(bool manual = false) { s.startTracking(manual); }
+    void stopTracking(uint8_t flags = 0) { s.mCloseFlags |= flags; s.stopTracking(); }
     void hr(uint8_t bpm, uint8_t trust = 3) { s.addHrSample(bpm, trust); }
     bool acceptHr(uint8_t bpm, uint8_t trust) { return s.acceptHrSample(bpm, trust); }
     void motion(uint8_t events) { s.mEpochMovement = static_cast<uint8_t>(s.mEpochMovement + events); }
     void closeEpoch() { s.closeCurrentEpoch(); }
     void closeEpochsIfDue() { s.closeEpochsIfDue(); }
     void flush() { s.flushEpochs(); }
-    void recover() { s.recoverInterruptedSession(); }
-    void setWorn(bool worn) { s.mWornNow = worn; }
+    bool recover() { return s.recoverInterruptedSession(); }
+    void loadSettings() { s.loadSettings(); }
+    // TOUCH_DETECT as the sensor reports it: off also ends the epoch's
+    // worn state only if it never comes back before the boundary.
+    void setWorn(bool worn) { s.mWornNow = worn; if (worn) s.mEpochWorn = true; }
+    void setEpochWorn(bool worn) { s.mEpochWorn = worn; }
     void setNextEpochCloseMs(uint32_t ms) { s.mNextEpochCloseMs = ms; }
-    void setUnwornSinceMs(uint32_t ms) { s.mUnwornSinceMs = ms; }
     void setBatteryPct(uint8_t pct) { s.mBatteryPct = pct; }
 
     // State
@@ -42,6 +45,9 @@ public:
     uint16_t flushedEpochs() const { return s.mFlushedEpochs; }
     uint16_t bufferedEpochs() const { return s.mEpochBufCount; }
     std::time_t bedEpoch() const { return s.mBedEpoch; }
+    std::time_t closeAt() const { return s.mSessionCloseAt; }
+    uint16_t windowStartMin() const { return s.mWindowStartMin; }
+    uint16_t windowEndMin() const { return s.mWindowEndMin; }
     uint16_t moveWindowSum() const { return s.mMoveWindowSum; }
 
 private:
@@ -70,7 +76,7 @@ inline SDK::TestSupport::KernelFixture& freshKernel()
 
 // One service on reset kernel doubles, wall clock and ms clock in step.
 struct ServiceHarness {
-    // 2026-09-15 23:00:00 EDT — inside the 20:00-03:00 arming window.
+    // 2026-09-15 23:00:00 EDT — inside the default 21:00-09:00 window.
     static constexpr std::time_t kDefaultWall = 1789527600;
 
     SDK::TestSupport::KernelFixture& k;
@@ -114,25 +120,36 @@ struct ServiceHarness {
     std::string read(const std::string& path) const { return k.fileSystem.readFile(path); }
 };
 
-// Night-file views over raw bytes.
+// Night-file views over raw bytes. hdr is the SLP2 header; an SLP1 file
+// (recorded nights) fills v1 instead and sets slp1.
 struct NightView {
     Sleep::SessionHeader hdr{};
+    Sleep::SessionHeaderV1 v1{};
+    bool slp1 = false;
     std::vector<Sleep::EpochRecord> epochs;
     bool ok = false;
 
     explicit NightView(const std::string& bytes);
+    size_t headerSize() const { return slp1 ? sizeof(v1) : sizeof(hdr); }
 };
 
 inline NightView::NightView(const std::string& bytes)
 {
-    if (bytes.size() < sizeof(hdr)) {
+    size_t hs = 0;
+    if (bytes.size() >= sizeof(v1) && std::memcmp(bytes.data(), "SLP1", 4) == 0) {
+        std::memcpy(&v1, bytes.data(), sizeof(v1));
+        slp1 = true;
+        hs = sizeof(v1);
+    } else if (bytes.size() >= sizeof(hdr) && std::memcmp(bytes.data(), "SLP2", 4) == 0) {
+        std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        hs = sizeof(hdr);
+    } else {
         return;
     }
-    std::memcpy(&hdr, bytes.data(), sizeof(hdr));
-    size_t n = (bytes.size() - sizeof(hdr)) / sizeof(Sleep::EpochRecord);
+    size_t n = (bytes.size() - hs) / sizeof(Sleep::EpochRecord);
     epochs.resize(n);
-    std::memcpy(epochs.data(), bytes.data() + sizeof(hdr), n * sizeof(Sleep::EpochRecord));
-    ok = std::memcmp(hdr.magic, "SLP1", 4) == 0;
+    std::memcpy(epochs.data(), bytes.data() + hs, n * sizeof(Sleep::EpochRecord));
+    ok = true;
 }
 
 inline std::string dateFile(uint32_t dateKey)

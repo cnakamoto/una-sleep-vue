@@ -20,7 +20,10 @@ live-flag + close-confirm (more moving parts for marginal gain).
 - REM must be computed on-watch: the phone only ever receives epoch
   records, so the HRV features that feed the pass never leave the device.
   (The features are persisted in the SLP2 trailer for offline re-tuning,
-  but classification is not the phone's job.)
+  but classification is not the phone's job. SLP2 shipped first for the
+  recording window — ADR-0007 — with `remMin` and `trailerOffset`
+  reserved, so REM needs no further format change; the pass runs on the
+  sleep period.)
 - Discard rules (<3 h sessions, motionless-table captures) run *before*
   the REM pass; discarded captures are never REM-staged.
 - A crash or interruption mid-night degrades gracefully to exactly the
