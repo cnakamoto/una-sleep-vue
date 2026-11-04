@@ -13,6 +13,11 @@ import SwiftUI
 struct NightPagerView: View {
     @EnvironmentObject private var state: AppState
     @State private var selection: UInt32
+    // Adjust-sleep edit state for the current page. While editing the
+    // pager shows that one page without the TabView, so a drag on the
+    // charts can never turn into a page swipe.
+    @State private var editing = false
+    @State private var draft: ClosedRange<Date>?
 
     init(initial: Night) {
         _selection = State(initialValue: initial.header.dateKey)
@@ -32,29 +37,42 @@ struct NightPagerView: View {
     private var hasNewer: Bool { index.map { $0 < nights.count - 1 } ?? false }
 
     var body: some View {
-        TabView(selection: $selection) {
-            ForEach(nights, id: \.header.dateKey) { night in
-                NightDetailView(night: night)
-                    .tag(night.header.dateKey)
+        Group {
+            if editing, let current {
+                NightDetailView(night: current, editing: $editing, draft: $draft)
+            } else {
+                TabView(selection: $selection) {
+                    ForEach(nights, id: \.header.dateKey) { night in
+                        NightDetailView(night: night, editing: $editing, draft: $draft)
+                            .tag(night.header.dateKey)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
             }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
         .navigationTitle(current?.displayDate ?? "")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(editing)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { step(-1) } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(!hasOlder)
-                .accessibilityLabel("Previous night")
+            if !editing {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { step(-1) } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(!hasOlder)
+                    .accessibilityLabel("Previous night")
 
-                Button { step(1) } label: {
-                    Image(systemName: "chevron.right")
+                    Button { step(1) } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(!hasNewer)
+                    .accessibilityLabel("Next night")
                 }
-                .disabled(!hasNewer)
-                .accessibilityLabel("Next night")
             }
+        }
+        .onChange(of: selection) {
+            editing = false
+            draft = nil
         }
     }
 

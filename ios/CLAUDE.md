@@ -21,8 +21,11 @@ Read `../AGENTS.md` first (repo-wide rules). Full human documentation:
   (Ignore the `sysroot`/`search path` linker warnings — CLI environment
   noise, not code issues.)
 - **Parser gate:** rebuild and run ParserCheck (see README §Debugging) —
-  parser output must stay byte-exact against `tools/plot_night.py` and
-  `zlib.crc32` on `nights/*.bin`.
+  its self-tests (SLP2 fixture, WRITE codecs, settings.json) must pass,
+  and its per-file output must `diff` clean against
+  `tools/verify_night.py` on `nights/*.bin` plus the `--fixture` SLP2
+  night. `nights/` is gitignored — in a worktree, read it from the main
+  checkout.
 - **After editing `project.pbxproj`:** `plutil -lint` it.
 - Full `xcodebuild` from CLI is flaky here (CoreSimulator 1051.54 vs
   Xcode 26.6's 1051.55 — destination resolution fails). Use
@@ -31,9 +34,24 @@ Read `../AGENTS.md` first (repo-wide rules). Full human documentation:
 
 ## Invariants — do not break these
 
-- `FTS/FTSProtocol.swift` and `Model/NightFile.swift` must stay
-  **Foundation-only** (no CoreBluetooth/SwiftUI imports) — ParserCheck
-  compiles them on macOS.
+- `FTS/FTSProtocol.swift`, `Model/NightFile.swift` and
+  `Model/RecordingWindow.swift` must stay **Foundation-only** (no
+  CoreBluetooth/SwiftUI imports) — ParserCheck compiles them on macOS.
+- Night files (ADR-0007): read both SLP1 and SLP2; records start at the
+  header's `headerSize`. Every stat covers only the effective sleep
+  period's **worn** epochs (unworn = quality bit 31) — never the whole
+  session. Charts span `night.session` and shade outside `period`.
+  `Night` hashes by dateKey (navigation identity) but compares the
+  adjustment too (views refresh). The shared contracts — SLP2 header,
+  `settings.json`, `adjustments.json` — are fixed by the plan the watch
+  firmware codes against; don't change them unilaterally.
+- Sleep-period adjustments live in `adjustments.json` in the store
+  directory (`AdjustmentStore`), never in the watch's file. Keep them in
+  the metadata-query predicate, migration, backup export/import (local
+  wins, tombstoned dropped) and `NightStore.delete`.
+- The Recording window is pushed as `/Apps/SleepVue/settings.json` (FTS
+  WRITE + DIGEST) at the start of `AppState.sync` while `windowDirty`;
+  the push must never fail the night sync.
 - Never DELETE `slp_cur.bin`, `slp_last.bin`, or `slp_idx.bin` on the
   watch; only archived `slp_YYYYMMDD.bin` files, and only after verified
   transfer (+ Health export when enabled).
@@ -70,7 +88,10 @@ Read `../AGENTS.md` first (repo-wide rules). Full human documentation:
   iOS holds its ANCS link; a scan-only implementation is a regression.
 - HealthKit export must stay idempotent: every sample needs
   `HKMetadataKeySyncIdentifier` (`sleepvue.<dateKey>.<run>`) + sync
-  version. Write-only — do not add read permissions without asking.
+  version. Export covers the sleep period only. `HealthKitExporter.delete`
+  must only ever match this app's own samples (source predicate + our
+  sync identifiers); an adjust is delete-then-export. Write-only — do not
+  add read permissions without asking.
 - Bump `MARKETING_VERSION` in **both** target build configurations on
   every behavioral change.
 
@@ -78,7 +99,8 @@ Read `../AGENTS.md` first (repo-wide rules). Full human documentation:
 
 - FTS protocol: `../una-sdk/Docs/BLE-File-Transfer-Service.md`
 - GATT service map: `../una-sdk/Docs/BLE-Services-Overview.md`
-- SLP1 night layout: `../SleepVue/Software/Libs/Header/SleepTypes.hpp`
+- SLP1/SLP2 night layout: `../SleepVue/Software/Libs/Header/SleepTypes.hpp`
+  and `../docs/adr/0007-record-window-adjust-sleep-period.md`
 
 ## pbxproj conventions
 

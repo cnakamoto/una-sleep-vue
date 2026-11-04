@@ -168,13 +168,16 @@ private struct NightRow: View {
             HStack {
                 Text(night.displayDate).font(.headline)
                 Spacer()
-                Text(minutesText(night.totalMinutes))
+                Text(night.hasPeriod ? minutesText(night.totalMinutes) : "No sleep")
                     .font(.subheadline.weight(.medium))
             }
             HStack(spacing: 12) {
-                Text("\(timeText(night.bed)) → \(timeText(night.wake))")
+                Text(periodText(night))
                 Spacer()
-                Text("Deep \(minutesText(night.minutes(of: .deep)))")
+                if night.hasPeriod {
+                    Text("Deep \(minutesText(night.minutes(of: .deep)))"
+                         + (night.isAdjusted ? " · adjusted" : ""))
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)

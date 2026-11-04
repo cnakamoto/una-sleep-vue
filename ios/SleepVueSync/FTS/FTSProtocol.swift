@@ -26,6 +26,9 @@ enum FTS {
         case read = 0x10
         case readData = 0x11
         case readPacing = 0x12
+        case write = 0x20
+        case writePacing = 0x21
+        case writeData = 0x22
         case delete = 0x30
         case deleteStatus = 0x31
         case listDir = 0x50
@@ -91,6 +94,14 @@ struct FTSReadChunk {
     let data: Data
 }
 
+struct FTSWritePacing {
+    let status: FTS.Status
+    let offset: UInt32
+    let truncatedTime: UInt64 // mtime as stored, ns since unix epoch
+    /// Bytes still expected; 0 = terminal ACK. bytesAcked = totalSize − freeSpace.
+    let freeSpace: UInt32
+}
+
 struct FTSDigest {
     let status: FTS.Status
     let fileSize: UInt32
@@ -150,6 +161,35 @@ enum FTSPacket {
         d.appendLE16(UInt16(p.count))
         d.append(p)
         return d
+    }
+
+    // WRITE 0x20: {cmd, reserved, pathLength(2), offset(4), currentTime(8, ns), totalSize(4), path}
+    static func makeWrite(path: String, offset: UInt32, currentTimeNs: UInt64, totalSize: UInt32) -> Data {
+        var d = Data([FTS.Command.write.rawValue, 0])
+        let p = Data(path.utf8)
+        d.appendLE16(UInt16(p.count))
+        d.appendLE32(offset)
+        d.appendLE64(currentTimeNs)
+        d.appendLE32(totalSize)
+        d.append(p)
+        return d
+    }
+
+    // WRITE_DATA 0x22: {cmd, status=OK, reserved(2), offset(4), dataSize(4), data}
+    static func makeWriteData(offset: UInt32, data: Data) -> Data {
+        var d = Data([FTS.Command.writeData.rawValue, 0x01, 0, 0])
+        d.appendLE32(offset)
+        d.appendLE32(UInt32(data.count))
+        d.append(data)
+        return d
+    }
+
+    // WRITE_PACING 0x21: {cmd, status, reserved(2), offset(4), truncatedTime(8), freeSpace(4)}
+    static func parseWritePacing(_ d: Data) -> FTSWritePacing? {
+        guard d.count >= 20, d.first == FTS.Command.writePacing.rawValue,
+              let status = FTS.Status(rawValue: d[d.index(d.startIndex, offsetBy: 1)]) else { return nil }
+        return FTSWritePacing(status: status, offset: d.leU32(at: 4),
+                              truncatedTime: d.leU64(at: 8), freeSpace: d.leU32(at: 16))
     }
 
     // READ_DATA 0x11: {cmd, status, reserved(2), chunkOffset(4), totalLength(4), chunkLength(4), data}
@@ -229,6 +269,11 @@ extension Data {
         append(UInt8((v >> 8) & 0xFF))
         append(UInt8((v >> 16) & 0xFF))
         append(UInt8((v >> 24) & 0xFF))
+    }
+
+    mutating func appendLE64(_ v: UInt64) {
+        appendLE32(UInt32(v & 0xFFFF_FFFF))
+        appendLE32(UInt32(v >> 32))
     }
 
     func leU16(at offset: Int) -> UInt16 {
