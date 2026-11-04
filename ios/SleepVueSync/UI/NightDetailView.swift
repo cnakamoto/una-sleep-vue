@@ -6,18 +6,39 @@
 //  Same panels as tools/plot_night.py. Hosted as a page inside
 //  NightPagerView, which owns the navigation title and ‹ › controls.
 //
+//  Every chart spans the whole session (ADR-0007) with the time outside
+//  the sleep period washed out; every number covers the period only.
+//  "Adjust sleep" turns on edit mode: drag on the hypnogram to move the
+//  nearer of the two period bounds (snapped to whole minutes, clamped to
+//  the session), with live totals, then Save / Cancel / Reset to detected.
+//  The pager drops its swipe paging while editing (see NightPagerView), so
+//  the drag never fights the page swipe.
+//
 
 import Charts
 import SwiftUI
 
 struct NightDetailView: View {
     let night: Night
+    /// Edit state lives in the pager so it survives the pager swapping its
+    /// TabView for a single page while editing.
+    @Binding var editing: Bool
+    @Binding var draft: ClosedRange<Date>?
+
+    @EnvironmentObject private var state: AppState
+    @State private var activeHandle: Handle?
+
+    private enum Handle { case start, end }
+
+    /// The period on screen: the draft while editing, else the effective one.
+    private var shownPeriod: ClosedRange<Date>? { editing ? draft : night.period }
+    private var stats: PeriodStats { editing ? night.stats(for: draft) : night.stats }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
-                stageSplit
+                if shownPeriod != nil { stageSplit }
                 hypnogramSection
                 hrSection
                 movementSection
@@ -30,47 +51,126 @@ struct NightDetailView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(minutesText(night.totalMinutes))
-                    .font(.system(size: 44, weight: .semibold, design: .rounded))
-                Spacer()
-                VStack(alignment: .trailing) {
-                    Text("\(timeText(night.bed)) → \(timeText(night.wake))")
-                    Text("HR \(night.hrMin)–\(night.hrMax) avg \(night.hrAvg)")
+            if let period = shownPeriod {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(minutesText(stats.totalMinutes))
+                        .font(.system(size: 44, weight: .semibold, design: .rounded))
+                        .contentTransition(.numericText())
+                    Spacer()
+                    VStack(alignment: .trailing) {
+                        Text("\(timeText(period.lowerBound)) → \(timeText(period.upperBound))")
+                            .monospacedDigit()
+                        Text("HR \(stats.hrMin)–\(stats.hrMax) avg \(stats.hrAvg)")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            } else {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("No sleep detected")
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                    Spacer()
+                }
             }
+
+            Text(sessionLine)
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             // Always one badge row tall (blank on unflagged nights) so the
             // charts don't jump when swiping between flagged/unflagged nights.
-            NightFlagBadges(flags: night.header.flags, reservesRow: true)
+            NightFlagBadges(flags: night.header.flags, adjusted: night.isAdjusted, reservesRow: true)
+
+            controls
+                .padding(.top, 4)
         }
+    }
+
+    private var sessionLine: String {
+        var line = "Recorded \(timeText(night.session.lowerBound)) → \(timeText(night.session.upperBound))"
+        if editing { line += " · drag on the stages chart to move the nearer bound" }
+        return line
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        if editing {
+            HStack(spacing: 12) {
+                Button("Cancel") {
+                    editing = false
+                    draft = nil
+                }
+                if night.isAdjusted {
+                    Button("Reset to detected") {
+                        state.adjust(night.header.dateKey, period: nil)
+                        editing = false
+                        draft = nil
+                    }
+                }
+                Spacer()
+                Button("Save") {
+                    state.adjust(night.header.dateKey, period: draft)
+                    editing = false
+                    draft = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(draft == nil || draft == night.period)
+            }
+            .font(.subheadline)
+        } else if night.period == nil {
+            Button("Set sleep period") {
+                draft = Self.middle(of: night.session, hours: 8)
+                editing = true
+            }
+            .buttonStyle(.bordered)
+            .font(.subheadline)
+        } else {
+            Button("Adjust sleep") {
+                draft = night.period
+                editing = true
+            }
+            .buttonStyle(.bordered)
+            .font(.subheadline)
+        }
+    }
+
+    /// The session's middle `hours` (the whole session if shorter),
+    /// minute-snapped — where "Set sleep period" puts the handles.
+    static func middle(of session: ClosedRange<Date>, hours: Double) -> ClosedRange<Date> {
+        let length = session.upperBound.timeIntervalSince(session.lowerBound)
+        let span = min(length, hours * 3600)
+        let start = snapToMinute(session.lowerBound.addingTimeInterval((length - span) / 2))
+        let lo = max(start, session.lowerBound)
+        let hi = min(snapToMinute(lo.addingTimeInterval(span)), session.upperBound)
+        return lo...max(lo, hi)
+    }
+
+    static func snapToMinute(_ d: Date) -> Date {
+        Date(timeIntervalSince1970: (d.timeIntervalSince1970 / 60).rounded() * 60)
     }
 
     // MARK: - Stage split
 
     private var stageSplit: some View {
-        let awake = night.minutes(of: .awake)
-        let light = night.minutes(of: .light)
-        let deep = night.minutes(of: .deep)
-        let total = max(1, awake + light + deep)
+        let s = stats
+        let stages: [SleepStage] = s.remMinutes > 0 ? [.awake, .rem, .light, .deep] : [.awake, .light, .deep]
+        let total = max(1, stages.reduce(0) { $0 + s.minutes(of: $1) })
 
         return VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
                 HStack(spacing: 2) {
-                    splitPart(.awake, minutes: awake, total: total, width: geo.size.width)
-                    splitPart(.light, minutes: light, total: total, width: geo.size.width)
-                    splitPart(.deep, minutes: deep, total: total, width: geo.size.width)
+                    ForEach(stages, id: \.self) { stage in
+                        splitPart(stage, minutes: s.minutes(of: stage), total: total, width: geo.size.width)
+                    }
                 }
             }
             .frame(height: 14)
             .clipShape(RoundedRectangle(cornerRadius: 7))
 
             HStack(spacing: 16) {
-                legend(.awake, minutes: awake)
-                legend(.light, minutes: light)
-                legend(.deep, minutes: deep)
+                ForEach(stages, id: \.self) { stage in
+                    legend(stage, minutes: s.minutes(of: stage))
+                }
             }
             .font(.caption)
         }
@@ -93,19 +193,88 @@ struct NightDetailView: View {
 
     /// One time domain for all panels — with hidden y-axes everywhere this
     /// makes the plot areas identical, so the charts align vertically.
-    private var xDomain: ClosedRange<Date> { night.bed...night.wake }
+    private var xDomain: ClosedRange<Date> { night.session }
 
     private var hypnogramSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Sleep stages").font(.headline)
-            HypnogramView(night: night)
+            HypnogramView(night: night, height: editing ? 160 : 120,
+                          periodOverride: editing ? .some(draft) : nil)
                 .sleepChartXAxis(xDomain)
+                .chartOverlay { proxy in
+                    GeometryReader { geo in
+                        if editing, let anchor = proxy.plotFrame {
+                            editOverlay(proxy: proxy, frame: geo[anchor])
+                        }
+                    }
+                }
+        }
+    }
+
+    // MARK: - Edit handles
+
+    /// A clear drag surface over the plot plus two knobs at the period
+    /// bounds. A drag grabs whichever bound is nearer where it started.
+    @ViewBuilder
+    private func editOverlay(proxy: ChartProxy, frame: CGRect) -> some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(Color.clear)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in drag(value, proxy: proxy, width: frame.width) }
+                        .onEnded { _ in activeHandle = nil }
+                )
+            if let draft {
+                knob(at: proxy.position(forX: draft.lowerBound), height: frame.height,
+                     active: activeHandle == .start)
+                knob(at: proxy.position(forX: draft.upperBound), height: frame.height,
+                     active: activeHandle == .end)
+            }
+        }
+        .frame(width: frame.width, height: frame.height)
+        .offset(x: frame.minX, y: frame.minY)
+    }
+
+    private func knob(at x: CGFloat?, height: CGFloat, active: Bool) -> some View {
+        Capsule()
+            .fill(Color.accentColor)
+            .frame(width: active ? 14 : 10, height: 28)
+            .overlay(Capsule().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
+            .position(x: x ?? -100, y: height / 2)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    private func drag(_ value: DragGesture.Value, proxy: ChartProxy, width: CGFloat) {
+        guard let current = draft else { return }
+        if activeHandle == nil {
+            let x0 = value.startLocation.x
+            let ds = abs((proxy.position(forX: current.lowerBound) ?? 0) - x0)
+            let de = abs((proxy.position(forX: current.upperBound) ?? width) - x0)
+            activeHandle = ds <= de ? .start : .end
+        }
+        let x = min(max(value.location.x, 0), width)
+        guard let raw: Date = proxy.value(atX: x) else { return }
+        let session = night.session
+        let t = min(max(Self.snapToMinute(raw), session.lowerBound), session.upperBound)
+        let minGap: TimeInterval = 60
+        switch activeHandle {
+        case .start:
+            let lo = min(t, current.upperBound.addingTimeInterval(-minGap))
+            draft = max(lo, session.lowerBound)...current.upperBound
+        case .end:
+            let hi = max(t, current.lowerBound.addingTimeInterval(minGap))
+            draft = current.lowerBound...min(hi, session.upperBound)
+        case nil:
+            break
         }
     }
 
     private var hrSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Heart rate · \(night.hrMin)–\(night.hrMax) bpm · \(night.hrCoverage) % coverage")
+            Text("Heart rate · \(stats.hrMin)–\(stats.hrMax) bpm · \(stats.hrCoverage) % coverage")
                 .font(.headline)
             // One series per contiguous run so the line breaks at dropouts
             // (>= 2 gap epochs) instead of bridging them.
@@ -145,6 +314,8 @@ struct NightDetailView: View {
                     )
                     .foregroundStyle(Self.hrColor)
                 }
+                OutsidePeriodMarks(session: night.session, period: shownPeriod)
+                if editing { PeriodHandleMarks(period: draft) }
             }
             .chartYScale(domain: Self.hrDomain)
             .chartPlotStyle { $0.clipped() }   // epochs outside 45–95 are cut off
@@ -157,6 +328,7 @@ struct NightDetailView: View {
     }
 
     private static let hrColor = Color(red: 0.88, green: 0.33, blue: 0.44)
+    private static let movementColor = Color(red: 0.78, green: 0.71, blue: 0.35)
     private static let hrDomain = 45...95
     private static let hrGridlines = Array(stride(from: 50, through: 90, by: 10))
     /// Clip markers sit 1 bpm inside the bound: drawn exactly on it, the
@@ -233,18 +405,22 @@ struct NightDetailView: View {
     private var movementSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Movement").font(.headline)
-            Chart(night.epochs, id: \.date) { epoch in
-                BarMark(
-                    x: .value("Time", epoch.date),
-                    y: .value("Motion", epoch.movement)
-                )
+            Chart {
+                ForEach(night.epochs, id: \.date) { epoch in
+                    BarMark(
+                        x: .value("Time", epoch.date),
+                        y: .value("Motion", epoch.movement)
+                    )
+                    .foregroundStyle(Self.movementColor)
+                }
+                OutsidePeriodMarks(session: night.session, period: shownPeriod)
+                if editing { PeriodHandleMarks(period: draft) }
             }
             // Fixed 0–8 so bar heights compare across nights. The field can
             // reach 63, but nights 2026-09-02…15 never exceed 7 (99th pct
             // ≤ 5), so a 0–63 axis would flatten every bar.
             .chartYScale(domain: 0...8)
             .chartPlotStyle { $0.clipped() }   // rare spikes > 8 are cut off
-            .foregroundStyle(Color(red: 0.78, green: 0.71, blue: 0.35))
             .frame(height: 100)
             .sleepChartXAxis(xDomain)
         }

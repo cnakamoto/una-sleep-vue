@@ -2,8 +2,8 @@
 //  SettingsView.swift
 //  SleepVueSync
 //
-//  Modal Settings sheet (gear on the home screen): Apple Health export,
-//  watch prune, manual backup, and the BLE debug log. Everything here is
+//  Modal Settings sheet (gear on the home screen): recording window,
+//  Apple Health export, watch prune, manual backup, and the BLE debug log. Everything here is
 //  configuration or diagnostics — the sync action itself stays on the home
 //  screen.
 //
@@ -14,10 +14,17 @@ struct SettingsView: View {
     @EnvironmentObject private var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var pickingBackupFolder: ((URL?) -> Void)?
+    // Local picker values: an intermediate combination may be out of the
+    // 4–16 h range, so only valid windows are handed to AppState.
+    @State private var windowStart = Date()
+    @State private var windowEnd = Date()
+    @State private var windowLoaded = false
 
     var body: some View {
         NavigationStack {
             Form {
+                recordingWindowSection
+
                 Section("Apple Health") {
                     Toggle("Write nights to Apple Health", isOn: Binding(
                         get: { state.healthExportEnabled },
@@ -99,6 +106,7 @@ struct SettingsView: View {
                     Text("Persists across launches, so background syncs leave a trail. Background refresh runs a few times a day at iOS's discretion.")
                 }
             }
+            .onAppear(perform: loadWindow)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -116,5 +124,59 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Recording window
+
+    private var pickedWindow: RecordingWindow {
+        RecordingWindow(startMin: Self.minutes(of: windowStart), endMin: Self.minutes(of: windowEnd))
+    }
+
+    private var recordingWindowSection: some View {
+        let picked = pickedWindow
+        return Section {
+            DatePicker("Starts", selection: $windowStart, displayedComponents: .hourAndMinute)
+            DatePicker("Ends", selection: $windowEnd, displayedComponents: .hourAndMinute)
+            if !picked.isValid {
+                Text("The window must be 4 to 16 hours long — currently \(minutesText(picked.lengthMin)).")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if state.windowDirty {
+                Text("Sent to the watch on the next sync.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !state.windowNote.isEmpty {
+                Text(state.windowNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Recording window")
+        } footer: {
+            Text("The watch records this span every night, \(RecordingWindow.clockText(state.recordingWindow.startMin))–\(RecordingWindow.clockText(state.recordingWindow.endMin)) (\(minutesText(state.recordingWindow.lengthMin))), and runs on up to 2 h past the end if you're still asleep. It marks the sleep period inside; you can adjust it on each night. Changes apply from the next night.")
+        }
+        .onChange(of: windowStart) { saveWindowIfValid() }
+        .onChange(of: windowEnd) { saveWindowIfValid() }
+    }
+
+    private func loadWindow() {
+        guard !windowLoaded else { return }
+        windowLoaded = true
+        windowStart = Self.date(minutes: state.recordingWindow.startMin)
+        windowEnd = Self.date(minutes: state.recordingWindow.endMin)
+    }
+
+    private func saveWindowIfValid() {
+        guard windowLoaded else { return }
+        state.setRecordingWindow(pickedWindow)
+    }
+
+    private static func minutes(of date: Date) -> Int {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return (c.hour ?? 0) * 60 + (c.minute ?? 0)
+    }
+
+    private static func date(minutes: Int) -> Date {
+        Calendar.current.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: Date()) ?? Date()
     }
 }

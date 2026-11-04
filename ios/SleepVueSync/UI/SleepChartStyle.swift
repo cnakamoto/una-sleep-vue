@@ -35,3 +35,48 @@ extension View {
         modifier(SleepChartXAxis(domain: domain))
     }
 }
+
+// MARK: - Outside-the-period shading (ADR-0007)
+
+/// The parts of a session outside its sleep period — the whole session
+/// when there is none. Charts draw `OutsidePeriodMarks` over their data so
+/// the recorded-but-awake time reads as washed out, not as sleep.
+func outsidePeriodSpans(session: ClosedRange<Date>, period: ClosedRange<Date>?) -> [ClosedRange<Date>] {
+    guard let period else { return [session] }
+    var spans: [ClosedRange<Date>] = []
+    if period.lowerBound > session.lowerBound { spans.append(session.lowerBound...period.lowerBound) }
+    if period.upperBound < session.upperBound { spans.append(period.upperBound...session.upperBound) }
+    return spans
+}
+
+struct OutsidePeriodMarks: ChartContent {
+    let session: ClosedRange<Date>
+    let period: ClosedRange<Date>?
+
+    var body: some ChartContent {
+        ForEach(outsidePeriodSpans(session: session, period: period), id: \.lowerBound) { span in
+            // No y values: the rectangle spans the full plot height.
+            RectangleMark(
+                xStart: .value("From", span.lowerBound),
+                xEnd: .value("To", span.upperBound)
+            )
+            .foregroundStyle(Color(uiColor: .systemBackground).opacity(0.7))
+        }
+    }
+}
+
+/// Vertical rules at the period bounds, drawn while adjusting.
+struct PeriodHandleMarks: ChartContent {
+    let period: ClosedRange<Date>?
+
+    var body: some ChartContent {
+        if let period {
+            RuleMark(x: .value("Sleep start", period.lowerBound))
+                .lineStyle(StrokeStyle(lineWidth: 2))
+                .foregroundStyle(Color.accentColor)
+            RuleMark(x: .value("Sleep end", period.upperBound))
+                .lineStyle(StrokeStyle(lineWidth: 2))
+                .foregroundStyle(Color.accentColor)
+        }
+    }
+}

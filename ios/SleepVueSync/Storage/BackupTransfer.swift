@@ -8,7 +8,8 @@
 //  signed out of iCloud, and moving history between bundle identifiers.
 //
 //  A backup is a plain folder ("SleepVue Backup") holding the raw
-//  slp_YYYYMMDD.bin night files plus tombstones.json — the same files the
+//  slp_YYYYMMDD.bin night files plus tombstones.json and adjustments.json
+//  (sleep-period corrections, ADR-0007) — the same files the
 //  store keeps, so a backup is inspectable (and plottable on a Mac) as-is.
 //  Import unions tombstones BEFORE copying nights and never imports a
 //  tombstoned night, so deletions recorded in the backup are honored.
@@ -21,6 +22,10 @@ struct BackupImport {
     var nights: [(fileName: String, data: Data)]
     /// Tombstones recorded in the backup (union these into TombstoneStore).
     var tombstones: Set<String>
+    /// Sleep-period adjustments from the backup, tombstoned keys already
+    /// dropped. Apply with AdjustmentStore.mergeMissing — a local
+    /// adjustment always beats the backup's.
+    var adjustments: [String: SleepAdjustment]
 }
 
 enum BackupTransfer {
@@ -38,7 +43,7 @@ enum BackupTransfer {
         }
     }
 
-    /// Copy nights + tombstones.json from the store directory into
+    /// Copy nights + tombstones.json + adjustments.json from the store directory into
     /// "<folder>/SleepVue Backup/". Returns the number of files written.
     /// Existing files are replaced — the store is the source of truth.
     @discardableResult
@@ -48,7 +53,10 @@ enum BackupTransfer {
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
 
         let names = ((try? fm.contentsOfDirectory(atPath: storeDirectory.path)) ?? [])
-            .filter { NightStore.dateKey(fromFileName: $0) != nil || $0 == TombstoneStore.fileName }
+            .filter {
+                NightStore.dateKey(fromFileName: $0) != nil
+                    || $0 == TombstoneStore.fileName || $0 == AdjustmentStore.fileName
+            }
         var written = 0
         for name in names {
             let destination = backupDir.appendingPathComponent(name)
@@ -85,9 +93,13 @@ enum BackupTransfer {
             nights.append((name, data))
         }
 
-        if nights.isEmpty && backupTombstones.isEmpty {
+        let allTombstones = tombstoned.union(backupTombstones)
+        let adjustments = AdjustmentStore.read(folder.appendingPathComponent(AdjustmentStore.fileName))
+            .filter { !allTombstones.contains($0.key) }
+
+        if nights.isEmpty && backupTombstones.isEmpty && adjustments.isEmpty {
             throw BackupError.notABackup
         }
-        return BackupImport(nights: nights, tombstones: backupTombstones)
+        return BackupImport(nights: nights, tombstones: backupTombstones, adjustments: adjustments)
     }
 }

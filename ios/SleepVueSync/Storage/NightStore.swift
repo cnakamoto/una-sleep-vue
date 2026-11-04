@@ -89,16 +89,24 @@ final class NightStore {
     }
 
     /// Move locally-stored nights (pre-iCloud installs, or nights synced
-    /// while signed out) into the container, tombstones.json included. On a
+    /// while signed out) into the container, tombstones.json and
+    /// adjustments.json included. On a
     /// name clash the container copy wins: night files from the same watch
     /// are byte-identical, and single-device tombstone sets can't diverge.
     private func migrateLocalNights(into cloudDirectory: URL) {
         let fm = FileManager.default
         let names = (try? fm.contentsOfDirectory(atPath: Self.localDirectory.path)) ?? []
-        for name in names where (name.hasPrefix("slp_") && name.hasSuffix(".bin")) || name == TombstoneStore.fileName {
+        for name in names where (name.hasPrefix("slp_") && name.hasSuffix(".bin"))
+            || name == TombstoneStore.fileName || name == AdjustmentStore.fileName {
             let source = Self.localDirectory.appendingPathComponent(name)
             let destination = cloudDirectory.appendingPathComponent(name)
-            if fm.fileExists(atPath: destination.path) {
+            if name == AdjustmentStore.fileName, fm.fileExists(atPath: destination.path) {
+                // Adjustments made while signed out fill dateKeys the
+                // container doesn't have; the container's own edits win.
+                AdjustmentStore(directory: { cloudDirectory })
+                    .mergeMissing(AdjustmentStore.read(source))
+                try? fm.removeItem(at: source)
+            } else if fm.fileExists(atPath: destination.path) {
                 try? fm.removeItem(at: source)
             } else {
                 try? fm.moveItem(at: source, to: destination)
@@ -115,13 +123,16 @@ final class NightStore {
     /// whole point of "tombstones win, eventually" on a fresh install. It
     /// also has to be *downloaded* before TombstoneStore can read it, and
     /// an undownloaded placeholder reads as an empty tombstone set.
+    /// adjustments.json likewise: a period corrected on another device (or
+    /// restored after a reinstall) must reach the UI and Health.
     private func startMetadataQuery() {
         let query = NSMetadataQuery()
         query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
         query.predicate = NSPredicate(
-            format: "%K LIKE %@ OR %K == %@",
+            format: "%K LIKE %@ OR %K == %@ OR %K == %@",
             NSMetadataItemFSNameKey, "slp_*.bin",
-            NSMetadataItemFSNameKey, TombstoneStore.fileName
+            NSMetadataItemFSNameKey, TombstoneStore.fileName,
+            NSMetadataItemFSNameKey, AdjustmentStore.fileName
         )
         metadataQuery = query
 
@@ -180,10 +191,14 @@ final class NightStore {
             .sorted { $0.header.dateKey > $1.header.dateKey } // newest first
     }
 
-    /// Removes the file. In the iCloud container the deletion propagates to
-    /// the backup automatically — mirror semantics, delete means delete.
+    /// Removes the file and its sleep-period adjustment. In the iCloud
+    /// container the deletion propagates to the backup automatically —
+    /// mirror semantics, delete means delete. Also the tombstone reconcile
+    /// path, so a tombstoned night never leaves an orphan adjustment.
     func delete(_ night: Night) throws {
         let name = "slp_\(night.header.dateKey).bin"
+        let dir = directory
+        AdjustmentStore(directory: { dir }).remove(String(night.header.dateKey))
         try FileManager.default.removeItem(at: directory.appendingPathComponent(name))
     }
 

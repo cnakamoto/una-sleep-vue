@@ -5,6 +5,12 @@
 //  Owns the FTS client and the local store; drives the sync flow:
 //  LISTDIR /Apps/SleepVue/ → download each night we don't have yet →
 //  parse → DIGEST-verify (protocol v5) → persist → refresh the list.
+//  Before listing, a changed Recording window is pushed to the watch as
+//  /Apps/SleepVue/settings.json (WRITE + DIGEST).
+//
+//  Sleep-period adjustments (ADR-0007) live in adjustments.json beside the
+//  nights and are merged into each Night on load; adjusting a night
+//  rewrites its Apple Health samples.
 //
 
 import Combine
@@ -38,17 +44,29 @@ final class AppState: ObservableObject {
     @Published private(set) var backupAvailable = false
     @Published private(set) var backupNote = ""
 
+    // Recording window (ADR-0007): what the watch records every night.
+    // windowDirty = changed on the phone, not yet confirmed on the watch;
+    // the next sync (foreground or background) pushes settings.json.
+    @Published private(set) var recordingWindow: RecordingWindow
+    @Published private(set) var windowDirty: Bool
+    @Published private(set) var windowNote = ""
+
     /// SleepVue stores its nights in its app-private dir, visible over FTS here.
     static let watchDir = "/Apps/SleepVue"
 
     private let store = NightStore()
     private let tombstoneStore: TombstoneStore
+    private let adjustmentStore: AdjustmentStore
     private let health = HealthKitExporter()
     private var cancellables: Set<AnyCancellable> = []
+    private var healthRewrite: Task<Void, Never>?
 
     private static let healthEnabledKey = "sleepvue.healthExportEnabled"
     private static let healthExportedKey = "sleepvue.healthExportedDateKeys"
     private static let pruneEnabledKey = "sleepvue.pruneAfterSync"
+    private static let windowStartKey = "sleepvue.windowStartMin"
+    private static let windowEndKey = "sleepvue.windowEndMin"
+    private static let windowDirtyKey = "sleepvue.windowDirty"
     /// Legacy UserDefaults tombstone list (≤ v0.7.1) — migration source only.
     private static let deletedKey = "sleepvue.deletedDateKeys"
 
@@ -70,10 +88,15 @@ final class AppState: ObservableObject {
     init() {
         healthExportEnabled = UserDefaults.standard.bool(forKey: Self.healthEnabledKey)
         pruneAfterSync = UserDefaults.standard.bool(forKey: Self.pruneEnabledKey)
+        recordingWindow = Self.loadWindow()
+        // Never pushed yet → dirty, so the first v0.12.0 sync writes the
+        // file (harmless to watches before v0.10.0, which ignore it).
+        windowDirty = UserDefaults.standard.object(forKey: Self.windowDirtyKey) as? Bool ?? true
 
         // After this assignment every stored property is initialized and
         // self is fully usable (closures below capture it).
         tombstoneStore = TombstoneStore(directory: { [store] in store.directory })
+        adjustmentStore = AdjustmentStore(directory: { [store] in store.directory })
         tombstoneStore.migrate(fromUserDefaultsKey: Self.deletedKey)
 
         // Surface FTSClient's @Published changes through AppState so views
@@ -162,6 +185,8 @@ final class AppState: ObservableObject {
             for (fileName, data) in result.nights {
                 try store.save(data, fileName: fileName)
             }
+            // A backup's correction only fills nights with no local one.
+            adjustmentStore.mergeMissing(result.adjustments)
             backupNote = "Imported \(result.nights.count) night(s)"
                 + (result.tombstones.isEmpty ? "" : " · \(result.tombstones.count) deletion(s)")
             DebugLog.write("backup imported: \(result.nights.count) night(s)")
@@ -173,7 +198,111 @@ final class AppState: ObservableObject {
     }
 
     func reloadLocal() {
-        nights = store.loadAll()
+        let adjustments = adjustmentStore.all()
+        nights = store.loadAll().map { night in
+            guard let period = adjustments[String(night.header.dateKey)]?.period else { return night }
+            return night.with(adjustment: period)
+        }
+    }
+
+    /// Set (or, with nil, reset to detected) a night's sleep period. The
+    /// period is clamped to the session and stored in adjustments.json;
+    /// when Health export is on, that night's samples are deleted and
+    /// rewritten for the new period (bypassing the exported-once gate).
+    func adjust(_ dateKey: UInt32, period: ClosedRange<Date>?) {
+        let key = String(dateKey)
+        guard let night = nights.first(where: { $0.header.dateKey == dateKey }) else { return }
+        if let period, let clamped = Night.clamp(period, to: night.session) {
+            adjustmentStore.set(key, SleepAdjustment(clamped))
+            DebugLog.write("adjusted \(key): \(timeText(clamped.lowerBound))–\(timeText(clamped.upperBound))")
+        } else {
+            adjustmentStore.remove(key)
+            DebugLog.write("adjustment reset \(key)")
+        }
+        reloadLocal()
+        // Serialised: a quick second adjust must not interleave its
+        // delete/export with the first one's.
+        let previous = healthRewrite
+        healthRewrite = Task { [weak self] in
+            await previous?.value
+            await self?.rewriteHealth(dateKey)
+        }
+    }
+
+    /// Delete-and-rewrite one night in Apple Health after an adjustment.
+    private func rewriteHealth(_ dateKey: UInt32) async {
+        let key = String(dateKey)
+        guard healthExportEnabled,
+              let updated = nights.first(where: { $0.header.dateKey == dateKey }) else { return }
+        guard health.canWrite() else {
+            healthNote = HealthExportError.notAuthorized.localizedDescription
+            return
+        }
+        do {
+            let removed = try await health.delete(updated)
+            try await health.export(updated)
+            var done = exportedDateKeys
+            done.insert(key)
+            exportedDateKeys = done
+            healthNote = "Apple Health updated for \(updated.displayDate)"
+            DebugLog.write("health rewrite \(key): removed \(removed), exported period")
+        } catch {
+            healthNote = "Health update failed for \(updated.displayDate): \(error.localizedDescription)"
+            DebugLog.write("health rewrite \(key) failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Recording window
+
+    private static func loadWindow() -> RecordingWindow {
+        let d = UserDefaults.standard
+        guard let start = d.object(forKey: windowStartKey) as? Int,
+              let end = d.object(forKey: windowEndKey) as? Int else { return .default }
+        let window = RecordingWindow(startMin: start, endMin: end)
+        return window.isValid ? window : .default
+    }
+
+    /// Store a new window (rejected unless 4–16 h) and mark it for push on
+    /// the next sync. Returns false if invalid.
+    @discardableResult
+    func setRecordingWindow(_ window: RecordingWindow) -> Bool {
+        guard window.isValid else { return false }
+        guard window != recordingWindow else { return true }
+        recordingWindow = window
+        UserDefaults.standard.set(window.startMin, forKey: Self.windowStartKey)
+        UserDefaults.standard.set(window.endMin, forKey: Self.windowEndKey)
+        setWindowDirty(true)
+        windowNote = ""
+        return true
+    }
+
+    private func setWindowDirty(_ dirty: Bool) {
+        windowDirty = dirty
+        UserDefaults.standard.set(dirty, forKey: Self.windowDirtyKey)
+    }
+
+    /// Write settings.json to the watch and confirm it by DIGEST (v5+).
+    /// Failures are logged and leave the flag set for the next sync — they
+    /// never fail the night sync.
+    private func pushRecordingWindow() async {
+        let window = recordingWindow
+        let data = window.settingsJSON
+        do {
+            try await client.writeFile(RecordingWindow.watchPath, data: data)
+            if client.protocolVersion >= 5 {
+                let digest = try await client.digest(RecordingWindow.watchPath)
+                guard digest.fileSize == data.count, digest.crc32 == CRC32.compute(data) else {
+                    throw FTSError.digestMismatch
+                }
+            }
+            // Only clear if the user didn't change it again meanwhile.
+            if window == recordingWindow { setWindowDirty(false) }
+            windowNote = "Sent to the watch"
+            DebugLog.write("settings.json pushed: \(String(decoding: data, as: UTF8.self))")
+        } catch {
+            windowNote = "Not sent yet: \(describe(error))"
+            DebugLog.write("settings.json push failed: \(error.localizedDescription)")
+        }
     }
 
     func connect() async {
@@ -199,6 +328,11 @@ final class AppState: ObservableObject {
             if client.phase != .ready {
                 progressLabel = "Connecting…"
                 try await client.connect()
+            }
+
+            if windowDirty {
+                progressLabel = "Sending recording window…"
+                await pushRecordingWindow()
             }
 
             progressLabel = "Listing nights on watch…"
@@ -241,7 +375,10 @@ final class AppState: ObservableObject {
 
             if healthExportEnabled, !downloaded.isEmpty {
                 progressLabel = "Writing to Apple Health…"
-                await exportToHealth(downloaded)
+                // The reloaded copies carry any adjustment (e.g. restored
+                // from iCloud before the watch copy re-synced).
+                let keys = Set(downloaded.map(\.header.dateKey))
+                await exportToHealth(nights.filter { keys.contains($0.header.dateKey) })
             }
 
             // Prune AFTER the data is verified locally and pushed to Health.

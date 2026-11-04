@@ -56,12 +56,16 @@ final class FTSClient: NSObject, ObservableObject {
     private var connectTimeoutTask: Task<Void, Never>?
 
     // In-flight FTS operation (at most one).
-    private enum OpKind { case listDir, read, digest, delete }
+    private enum OpKind { case listDir, read, digest, delete, write }
     private var opKind: OpKind?
     private var listCont: CheckedContinuation<[FTSEntry], Error>?
     private var readCont: CheckedContinuation<Data, Error>?
     private var digestCont: CheckedContinuation<FTSDigest, Error>?
     private var deleteCont: CheckedContinuation<Void, Error>?
+    private var writeCont: CheckedContinuation<Void, Error>?
+
+    // WRITE state (classic stop-and-wait: one WRITE_DATA per WRITE_PACING).
+    private var writePayload = Data()
 
     // LISTDIR / READ accumulators.
     private var entries: [FTSEntry] = []
@@ -261,6 +265,21 @@ final class FTSClient: NSObject, ObservableObject {
         }
     }
 
+    /// WRITE a whole file (classic flow: WRITE, then one WRITE_DATA per
+    /// WRITE_PACING ACK until freeSpace == 0). Meant for small files —
+    /// settings.json is ~50 bytes, one chunk. A fresh write (offset 0)
+    /// truncates. Verify with `digest` afterwards on protocol v5+.
+    func writeFile(_ path: String, data: Data) async throws {
+        try beginOp(.write)
+        writePayload = data
+        let nowNs = UInt64(max(0, Date().timeIntervalSince1970) * 1_000_000_000)
+        return try await withCheckedThrowingContinuation { cont in
+            writeCont = cont
+            writeRaw(FTSPacket.makeWrite(path: path, offset: 0, currentTimeNs: nowNs,
+                                         totalSize: UInt32(data.count)))
+        }
+    }
+
     // MARK: - Operation plumbing
 
     private func beginOp(_ kind: OpKind) throws {
@@ -296,12 +315,15 @@ final class FTSClient: NSObject, ObservableObject {
         readCont = nil
         digestCont = nil
         deleteCont = nil
+        writeCont = nil
+        writePayload = Data()
         readProgress = nil
     }
 
     private func failPending(_ error: Error) {
-        let list = listCont, read = readCont, digest = digestCont, delete = deleteCont
+        let list = listCont, read = readCont, digest = digestCont, delete = deleteCont, write = writeCont
         finishOp()
+        write?.resume(throwing: error)
         list?.resume(throwing: error)
         read?.resume(throwing: error)
         digest?.resume(throwing: error)
@@ -462,6 +484,7 @@ final class FTSClient: NSObject, ObservableObject {
         case (.listDir, .listDirEntry): handleListDirEntry(data)
         case (.digest, .digestStatus): handleDigestStatus(data)
         case (.delete, .deleteStatus): handleDeleteStatus(data)
+        case (.write, .writePacing): handleWritePacing(data)
         default: break // stale/duplicate notification — ignore
         }
     }
@@ -624,6 +647,32 @@ final class FTSClient: NSObject, ObservableObject {
         let cont = deleteCont
         finishOp()
         cont?.resume()
+    }
+
+    // MARK: - WRITE handler
+
+    private func handleWritePacing(_ data: Data) {
+        guard let ack = FTSPacket.parseWritePacing(data) else { failPending(FTSError.malformedResponse); return }
+        guard ack.status == .ok else {
+            log("WRITE rejected (status \(ack.status.rawValue))")
+            failPending(FTSError.watchRejected(ack.status))
+            return
+        }
+        let total = UInt32(writePayload.count)
+        guard ack.freeSpace > 0 else {
+            log("WRITE ok — \(total) bytes")
+            let cont = writeCont
+            finishOp()
+            cont?.resume()
+            return
+        }
+        guard ack.freeSpace <= total, let peripheral else { failPending(FTSError.malformedResponse); return }
+        // Send the next chunk from the acknowledged high-water mark.
+        let acked = Int(total - ack.freeSpace)
+        let maxChunk = max(20, peripheral.maximumWriteValueLength(for: .withoutResponse) - 12)
+        let end = min(writePayload.count, acked + maxChunk)
+        let chunk = writePayload.subdata(in: acked..<end)
+        writeRaw(FTSPacket.makeWriteData(offset: UInt32(acked), data: chunk))
     }
 
     // MARK: - Failure / disconnect
