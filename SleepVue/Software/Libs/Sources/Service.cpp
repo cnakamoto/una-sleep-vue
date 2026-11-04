@@ -445,6 +445,14 @@ void Service::closeEpochsIfDue()
             closeCurrentEpoch();
         } else {
             idleEpochClosed();
+            if (mState == CustomMessage::TrackingState::TRACKING) {
+                // The window just opened: startTracking() set the first
+                // epoch's boundary 30 s out. Adding another epoch here made
+                // v0.9.0's auto-started sessions open with a 60 s epoch,
+                // every later epoch 30 s off its timestamp (the 2026-09/10
+                // probe replays mismatch on exactly that shift).
+                break;
+            }
         }
         mNextEpochCloseMs += Sleep::Config::kEpochSec * 1000;
     }
@@ -591,8 +599,20 @@ void Service::closeCurrentEpoch()
                                        mEpochHrDropped);
         ++mEpochBufCount;
     }
+    const uint16_t index = static_cast<uint16_t>(mFlushedEpochs + mEpochBufCount - 1);
     if (mEpochBufCount >= Sleep::Config::kFlushEveryEpochs) {
         flushEpochs();
+    }
+
+    if (Sleep::Config::kBeatProbeEnabled) {
+        // Epoch boundary marker: the replay splits the trail here, not by
+        // wall-clock time (epochs run on the ms clock, which drifts from
+        // the wall clock and jumps when the phone sets the time).
+        char line[40];
+        snprintf(line, sizeof(line), "B,%lu,%u\n",
+                 static_cast<unsigned long>(time(nullptr)),
+                 static_cast<unsigned>(index));
+        probeLine(line);
     }
 
     mEpochMovement = 0;

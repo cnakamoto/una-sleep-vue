@@ -54,18 +54,27 @@ BASELINE_MIN_EPOCHS = 30
 
 
 def load_probe(path):
-    """-> (start_epoch, {epoch_idx: [(bpm_int, trust)]})"""
+    """-> (start_epoch, {epoch_idx: [(bpm_int, trust)]})
+
+    v0.10.0 trails mark each epoch boundary ("B,<t>,<index>"): samples go
+    to the epoch the watch actually closed them in. Older trails are split
+    by wall-clock time, which drifts from the watch's ms epoch clock."""
     start = None
     samples = {}
-    for line in open(path):
-        p = line.rstrip().split(",")
+    lines = [line.rstrip().split(",") for line in open(path)]
+    marked = any(p[0] == "B" for p in lines)
+    epoch = 0
+    for p in lines:
         if p[0] == "S":
             start = int(p[1])
+        elif p[0] == "B" and start is not None:
+            epoch = int(p[2]) + 1
         elif p[0] == "H" and start is not None:
             t = int(p[1])
             bpm = int(int(p[2]) / 10.0 + 0.5)  # watch rounds per-sample
             trust = int(p[3])
-            samples.setdefault((t - start) // 30, []).append((t, bpm, trust))
+            idx = epoch if marked else (t - start) // 30
+            samples.setdefault(idx, []).append((t, bpm, trust))
     return start, samples
 
 

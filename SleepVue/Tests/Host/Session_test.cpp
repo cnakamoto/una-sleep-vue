@@ -145,6 +145,11 @@ TEST(Session, ClosedNightIsArchivedIndexedAndExported)
     EXPECT_TRUE(fit.crcValid());
     auto recs = fit.withGlobal(SDK::Fit::mesgNum(SDK::Fit::MesgNum::Record));
     EXPECT_EQ(recs.size(), static_cast<size_t>(epochsFor(200)));
+
+    // The probe trail marks every epoch boundary, last one "B,<t>,399".
+    std::string prb = h.read("prb_20260915.csv");
+    EXPECT_EQ(static_cast<int>(std::count(prb.begin(), prb.end(), 'B')), epochsFor(200));
+    EXPECT_NE(prb.find(",399\n"), std::string::npos);
 }
 
 TEST(Session, PeriodLeavesOutTheEveningAndTheMorning)
@@ -389,6 +394,13 @@ TEST_F(Loop, WindowOpeningStartsTheRecording)
     EXPECT_EQ(v.hdr.dateKey, kBedDate);
     EXPECT_EQ(v.hdr.sessionStart, static_cast<uint32_t>(kBed - 2 * 3600));
     EXPECT_EQ(v.hdr.flags, 0);
+
+    // The first epoch is 30 s like every other, so epoch i still covers
+    // sessionStart + i*30 (v0.9.0 auto-start opened with a 60 s epoch).
+    for (int i = 0; i < 3; ++i) {
+        tick(0);
+    }
+    EXPECT_EQ(p.flushedEpochs() + p.bufferedEpochs(), 3);
 }
 
 TEST_F(Loop, NothingRecordsOutsideTheWindow)

@@ -136,6 +136,7 @@ struct ProbeSample {
     uint32_t t;
     uint8_t bpm;    // 0: a worn-state line, trust carries worn 0/1
     uint8_t trust;
+    bool boundary = false;  // B line: the watch closed an epoch here
 };
 
 bool loadProbe(const fs::path& p, uint32_t& start, std::vector<ProbeSample>& out)
@@ -163,6 +164,9 @@ bool loadProbe(const fs::path& p, uint32_t& start, std::vector<ProbeSample>& out
         } else if (line[0] == 'T' && start != 0
                    && std::sscanf(line.c_str() + 2, "%lu,%u", &t, &a) == 2) {
             out.push_back({static_cast<uint32_t>(t), 0, static_cast<uint8_t>(a)});
+        } else if (line[0] == 'B' && start != 0
+                   && std::sscanf(line.c_str() + 2, "%lu,%u", &t, &a) == 2) {
+            out.push_back({static_cast<uint32_t>(t), 0, 0, true});
         }
     }
     return start != 0;
@@ -217,11 +221,17 @@ TEST(RealNights, RecoveryClosesEveryRecordedNightOutAsSlp2)
         ASSERT_EQ(v.epochs.size(), marked.size());
 
         // Inside the period only the stage bits may change (restaged from
-        // sleep onset); outside it the records stay as recorded.
-        ASSERT_NE(v.hdr.sleepStart, 0u);
-        uint32_t first = (v.hdr.sleepStart - v.hdr.sessionStart) / kEpochSec;
-        uint32_t end = (v.hdr.sleepEnd - v.hdr.sessionStart) / kEpochSec;
-        ASSERT_LT(first, end);
+        // sleep onset); outside it the records stay as recorded. A worn
+        // night without sleep (2026-09-23, a 06:39-10:42 morning capture)
+        // is kept with no period at all.
+        uint32_t first = 0, end = 0;
+        if (v.hdr.sleepStart != 0) {
+            first = (v.hdr.sleepStart - v.hdr.sessionStart) / kEpochSec;
+            end = (v.hdr.sleepEnd - v.hdr.sessionStart) / kEpochSec;
+            ASSERT_LT(first, end);
+        } else {
+            EXPECT_EQ(v.hdr.sleepEnd, 0u);
+        }
         ASSERT_LE(end, v.epochs.size());
         for (size_t i = 0; i < v.epochs.size(); ++i) {
             uint32_t mask = (i >= first && i < end) ? ~EpochRecord::kStageMask : ~0u;
@@ -266,16 +276,28 @@ TEST(RealNights, ProbeReplayMatchesTheWatchByteForByte)
             HostClock::set(t);
         };
         h.peer.startTracking();
+        // v0.10.0 trails mark each epoch boundary (B lines); older ones
+        // are split by wall-clock time, which drifts from the watch's
+        // epoch clock.
+        bool marked = std::any_of(samples.begin(), samples.end(),
+                                  [](const ProbeSample& x) { return x.boundary; });
         size_t s = 0;
         for (size_t i = 0; i < rv.epochs.size(); ++i) {
             uint32_t end = start + static_cast<uint32_t>((i + 1) * kEpochSec);
-            for (; s < samples.size() && samples[s].t < end; ++s) {
+            for (; s < samples.size(); ++s) {
+                if (marked ? samples[s].boundary : samples[s].t >= end) {
+                    break;
+                }
                 setClock(samples[s].t);
                 if (samples[s].bpm == 0) {
                     h.peer.setWorn(samples[s].trust != 0);
                 } else {
                     h.peer.hr(samples[s].bpm, samples[s].trust);
                 }
+            }
+            if (marked && s < samples.size()) {
+                end = samples[s].t;
+                ++s;  // consume this epoch's B line
             }
             h.peer.motion(rv.epochs[i].unworn() ? 0 : rv.epochs[i].movement());
             setClock(end);
