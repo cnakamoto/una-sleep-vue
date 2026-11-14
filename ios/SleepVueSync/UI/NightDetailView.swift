@@ -286,11 +286,6 @@ struct NightDetailView: View {
                     RuleMark(y: .value("bpm", bpm))
                         .lineStyle(StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(Color.secondary.opacity(0.4))
-                        .annotation(position: .top, alignment: .leading, spacing: 1) {
-                            Text("\(bpm)")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
                 }
                 // Where the curve leaves the band it flattens against the
                 // edge, which would otherwise be indistinguishable from a
@@ -316,6 +311,18 @@ struct NightDetailView: View {
                 }
                 OutsidePeriodMarks(session: night.session, period: shownPeriod)
                 if editing { PeriodHandleMarks(period: draft) }
+                // The bpm labels sit at the plot's left edge, which is
+                // usually outside the sleep period — so they go on clear
+                // rules drawn after the shading, never washed out by it.
+                ForEach(Self.hrGridlines, id: \.self) { bpm in
+                    RuleMark(y: .value("bpm", bpm))
+                        .foregroundStyle(Color.clear)
+                        .annotation(position: .top, alignment: .leading, spacing: 1) {
+                            Text("\(bpm)")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                        }
+                }
             }
             .chartYScale(domain: Self.hrDomain)
             .chartPlotStyle { $0.clipped() }   // epochs outside 45–95 are cut off
