@@ -591,3 +591,31 @@ TEST_F(Loop, CriticalBatteryAborts)
     EXPECT_FALSE(p.tracking());
     EXPECT_EQ(NightView(h.read(dateFile(kBedDate))).hdr.flags, Flags::kAbortedBattery);
 }
+
+// 2026-11-12/13 (prb_20261112/13.csv): after a low-battery abort the watch
+// was charged, yet both following sessions closed with kAbortedBattery in
+// the same second they opened, before any battery sample (no C line).
+// The battery level is only read while tracking, so the abort check saw
+// the previous session's critical reading. A new session must judge the
+// battery on its own fresh sample.
+TEST_F(Loop, StaleBatteryReadingDoesNotAbortTheNextSession)
+{
+    p.startTracking();
+    tick(0);
+    p.setBatteryPct(kBatteryAbortPct);
+    tick(0);
+    ASSERT_FALSE(p.tracking());
+
+    // Charged during the day; no sample arrives until the sensor reports.
+    h.advanceSec(12 * 3600);
+    p.startTracking(true);
+    for (int i = 0; i < 10; ++i) {
+        tick(0);
+        ASSERT_TRUE(p.tracking()) << i;
+    }
+
+    // A fresh critical reading still aborts.
+    p.setBatteryPct(kBatteryAbortPct);
+    tick(0);
+    EXPECT_FALSE(p.tracking());
+}

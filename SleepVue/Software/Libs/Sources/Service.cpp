@@ -373,6 +373,11 @@ void Service::startTracking(bool manual)
 
     // Motion + touch stay connected across states; HR + battery are
     // TRACKING-only.
+    // The battery is only sampled while tracking, so the last reading may
+    // be a previous session's (2026-11-12/13: a critical 8% from before a
+    // recharge aborted both nights in their first second). Wait for this
+    // session's own sample before the battery abort can fire.
+    mBatteryPct = 0xFF;
     mSensorHr.connect();
     mSensorBattery.connect();
 

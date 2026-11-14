@@ -82,7 +82,7 @@ STOP). Sleep data collection must run **all night with the GUI stopped**.
 | MOTION_DETECT | 0xB0 | event-driven | Movement epochs; wake/abort heuristics |
 | ACCELEROMETER | 0x10 | burst 1 Hz, duty-cycled | Movement magnitude when MOTION too coarse |
 | TOUCH_DETECT | 0x140 | event-driven | Watch off the wrist → unworn epochs |
-| BATTERY_LEVEL | 0x120 | every 5 min | Abort + warn if critically low |
+| BATTERY_LEVEL | 0x120 | every 5 min | Abort + warn if critically low (tracking only; each session waits for its own first reading, v0.10.1) |
 | SPO2 | 0xF1 | spot-check every 30 min (opt-in) | Oxygen events; **power-hungry, off by default** |
 | AMBIENT_TEMPERATURE | 0x70 | hourly (free-ish) | Nice-to-have context on the summary |
 
