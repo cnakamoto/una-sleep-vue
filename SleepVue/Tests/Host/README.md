@@ -20,7 +20,7 @@ is found at `una-sdk/` or `$UNA_SDK` (needs SDK 1.5+ for the host support).
 |---|---|
 | `HrFilter_test.cpp` | HR cleaning gates: trust, range, spike hold/confirm, stale re-arm, chain across epochs |
 | `Epoch_test.cpp` | Epoch HR upper median, quality byte, AWAKE/LIGHT/DEEP rules, baseline window and freeze, flush cadence |
-| `Session_test.cpp` | Placeholder header, close → archive/last/index/FIT of the sleep period, worn-time discard, stillness as unworn, index ring; the recording window: opening, settings file, closing awake, overrun to wake, the 2 h cap, manual stop, reboot with the night archived, unworn epochs, battery abort |
+| `Session_test.cpp` | Placeholder header, close → archive/last/index/FIT of the sleep period, worn-time discard, stillness as unworn, index ring; the recording window: opening, settings file, closing awake, overrun to wake, the 2 h cap, 10 min without HR as off the wrist (the charger), manual stop, reboot with the night archived, unworn epochs, battery abort |
 | `SleepPeriod_test.cpp` | The close-time pass: detection (evening, night waking, dozes, watch off), restaging equal to live staging and anchored at onset, period totals, and detection against `tools/sleep_period_study.py` on the recorded nights |
 | `Recovery_test.cpp` | Boot recovery of `slp_cur.bin`: resume inside the window, close-out after it, pre-0.10.0 SLP1 files, torn records, short and empty files |
 | `RealNights_test.cpp` | Recorded nights in `nights/` (gitignored; skipped without them) — see below |

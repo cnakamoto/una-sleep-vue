@@ -61,7 +61,11 @@ STOP). Sleep data collection must run **all night with the GUI stopped**.
   is recorded as *unworn epochs*, never an abort. At the window's end it
   closes unless the live wake rule says the user is still asleep; then it
   records on until the wake rule fires (flag `kAutoWake`) or for at most
-  2 h (`kOverrunCap`). R1 stops it (`kManual`); so does critical battery.
+  2 h (`kOverrunCap`). "Still asleep" needs the watch worn: 10 min
+  without an accepted HR sample counts as off the wrist (awake) even when
+  TOUCH_DETECT stays silent — on the charger on 2026-11-25 it never
+  reported, and the night overran 09:00 (v0.10.2, `kOffWristNoHrEpochs`).
+  R1 stops it (`kManual`); so does critical battery.
   A manual start outside the window ends with the next window's end.
 - **CLOSE** — `finalizeSessionFile()` reads the whole session into RAM
   (≤ 2400 epochs, ~10 KB) and runs the sleep-period pass (SleepPeriod.cpp,

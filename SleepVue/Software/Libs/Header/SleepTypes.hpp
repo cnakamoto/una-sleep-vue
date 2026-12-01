@@ -62,6 +62,14 @@ constexpr uint16_t kWindowMaxLenMin       = 16 * 60;
 // Still asleep at the window's end: keep recording until the wake rule
 // fires, at most this long past the end.
 constexpr uint16_t kOverrunMaxMin       = 120;
+// Worn epochs in a row without an accepted HR sample that make the wake
+// rule treat the watch as off the wrist (awake). TOUCH_DETECT stayed
+// silent all of 2026-11-24 and -25 (no T rows in the probe trail); on the
+// charger from 08:29 the 11-25 night read "worn and still" and overran
+// 09:00. 06:00-12:00 on every recorded night, the longest worn no-HR run
+// is 5 epochs (11-14); the charger gave 45. Evening runs reach 230
+// (11-01), but the rule is only consulted from the window's end on.
+constexpr uint16_t kOffWristNoHrEpochs  = 20;   // 10 min
 // RAM for the close-time pass holds a whole session: the longest window
 // plus the overrun is 18 h; 20 h leaves room for a manual start before
 // the window. A session reaching it closes like an overrun.

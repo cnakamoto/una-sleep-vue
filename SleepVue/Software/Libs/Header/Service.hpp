@@ -92,6 +92,10 @@ private:
     uint16_t                 mWakeWindowIdx;
     uint16_t                 mWakeWindowCount;
     uint16_t                 mWakeActiveSum;
+    // Worn epochs in a row with no accepted HR sample: at
+    // kOffWristNoHrEpochs the wake rule takes the watch as off the wrist,
+    // since TOUCH_DETECT can stay silent (on the charger, 2026-11-25).
+    uint16_t                 mNoHrRun;
 
     // Worn state from TOUCH_DETECT; an epoch is worn if the watch was on
     // the wrist at any moment of it.

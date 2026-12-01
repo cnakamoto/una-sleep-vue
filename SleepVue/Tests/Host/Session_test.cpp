@@ -367,10 +367,14 @@ struct Loop : ::testing::Test {
     ServiceHarness h;
     ServiceTestPeer& p = h.peer;
 
-    // One epoch through the service's own boundary logic.
-    void tick(uint8_t movement)
+    // One epoch through the service's own boundary logic, worn: a steady
+    // HR sample unless bpm is 0 (the optical sensor reading nothing).
+    void tick(uint8_t movement, uint8_t bpm = 60)
     {
         p.motion(movement);
+        if (bpm > 0) {
+            p.hr(bpm);
+        }
         h.advanceSec(kEpochSec);
         p.closeEpochsIfDue();
     }
@@ -488,6 +492,67 @@ TEST_F(Loop, StillAsleepAtTheWindowEndRecordsOnUntilWake)
     EXPECT_EQ(v.hdr.flags, Flags::kAutoWake);
     EXPECT_GT(v.hdr.sessionEnd, static_cast<uint32_t>(kWindowEnd));
     EXPECT_EQ(v.hdr.sleepEnd, kWindowEnd + 30 * 60);  // the first active epoch
+}
+
+// 2026-11-25: on the charger from 08:29, the watch never reported
+// TOUCH_DETECT off the wrist (no T rows in prb_20261125.csv), so "worn,
+// no motion" read as asleep and the night ran on past 09:00 until the USB
+// mount stopped the app. Ten minutes without an accepted HR sample means
+// off the wrist for the wake rule.
+TEST_F(Loop, WatchOnTheChargerAtTheWindowEndCloses)
+{
+    HostClock::set(kMorning);
+    p.startTracking();
+    for (int i = 0; i < epochsFor(210); ++i) {
+        tick(i % 30 == 0 ? 1 : 0);  // asleep until 08:30
+    }
+    for (int i = 0; i < epochsFor(30) - 1; ++i) {
+        tick(0, 0);  // on the charger: still, touch silent, no HR
+        ASSERT_TRUE(p.tracking()) << i;
+    }
+    tick(0, 0);  // 09:00
+    EXPECT_FALSE(p.tracking());
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.sessionEnd, static_cast<uint32_t>(kWindowEnd));
+    EXPECT_EQ(v.hdr.flags, 0);
+}
+
+TEST_F(Loop, ChargerDuringTheOverrunEndsIt)
+{
+    HostClock::set(kMorning);
+    p.startTracking();
+    for (int i = 0; i < epochsFor(250); ++i) {
+        tick(i % 30 == 0 ? 1 : 0);  // asleep until 09:10
+        ASSERT_TRUE(p.tracking()) << i;
+    }
+    for (int i = 0; i < kOffWristNoHrEpochs - 1; ++i) {
+        tick(0, 0);
+        ASSERT_TRUE(p.tracking()) << i;
+    }
+    tick(0, 0);  // the tenth minute without HR
+    EXPECT_FALSE(p.tracking());
+    NightView v(h.read(dateFile(kBedDate)));
+    ASSERT_TRUE(v.ok);
+    EXPECT_EQ(v.hdr.flags, Flags::kAutoWake);
+}
+
+// The worst morning dropout on any recorded night is 5 epochs
+// (2026-11-14); a short gap must not end a night still asleep.
+TEST_F(Loop, ShortHrDropoutKeepsTheOverrun)
+{
+    HostClock::set(kMorning);
+    p.startTracking();
+    for (int i = 0; i < epochsFor(235); ++i) {
+        tick(i % 30 == 0 ? 1 : 0);
+    }
+    for (int i = 0; i < kOffWristNoHrEpochs - 1; ++i) {
+        tick(0, 0);  // 08:55 to 09:04:30, no HR
+    }
+    for (int i = 0; i < epochsFor(20); ++i) {
+        tick(0);
+        ASSERT_TRUE(p.tracking()) << i;
+    }
 }
 
 TEST_F(Loop, OverrunStopsTwoHoursPastTheWindow)

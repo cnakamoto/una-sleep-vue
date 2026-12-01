@@ -64,6 +64,7 @@ Service::Service(SDK::Kernel& kernel)
     , mWakeWindowIdx(0)
     , mWakeWindowCount(0)
     , mWakeActiveSum(0)
+    , mNoHrRun(0)
     // Worn until TOUCH_DETECT says otherwise: a missing touch event must
     // not turn a night into unworn epochs (stillness is caught at close).
     , mWornNow(true)
@@ -329,6 +330,7 @@ void Service::resetLiveState()
     mWakeWindowIdx = 0;
     mWakeWindowCount = 0;
     mWakeActiveSum = 0;
+    mNoHrRun = 0;
     mEpochBufCount = 0;
     mLiveHr = 0;
     mOverrun = false;
@@ -435,6 +437,7 @@ void Service::stopTracking()
 bool Service::asleepNow() const
 {
     return mWornNow
+        && mNoHrRun < Sleep::Config::kOffWristNoHrEpochs
         && mWakeWindowCount >= Sleep::Config::kWakeWindowEpochs
         && mWakeActiveSum < Sleep::Config::kWakeMinActiveEpochs;
 }
@@ -566,6 +569,16 @@ void Service::closeCurrentEpoch()
             mWakeActiveSum += active;
         }
         ++mWakeWindowIdx;
+    }
+    // No HR for kOffWristNoHrEpochs straight: off the wrist for the wake
+    // rule. Unworn epochs are already active above; the record is
+    // unchanged (the replay gate compares records byte for byte).
+    if (!unworn && mEpochHrCount == 0) {
+        if (mNoHrRun < UINT16_MAX) {
+            ++mNoHrRun;
+        }
+    } else {
+        mNoHrRun = 0;
     }
 
     Sleep::Stage stage = classifyEpoch(mEpochMovement, hrMean);
